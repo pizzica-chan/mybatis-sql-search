@@ -52,7 +52,7 @@ public final class SearchQuery {
     }
 
     private static final List<String> FILTER_KINDS = List.of(
-            "table", "select", "insert", "update", "delete", "col", "column", "source", "db", "parse", "called");
+            "table", "select", "insert", "update", "delete", "col", "column", "source", "db", "parse", "called", "file");
 
     /** 句を指定する列の条件の名前と、その句。 */
     private static final Map<String, Set<Clause>> CLAUSE_KINDS = Map.ofEntries(
@@ -184,7 +184,8 @@ public final class SearchQuery {
     }
 
     private static boolean isNameFilter(String kind) {
-        return !kind.equals("source") && !kind.equals("db") && !kind.equals("parse") && !kind.equals("called");
+        return !kind.equals("source") && !kind.equals("db") && !kind.equals("parse") && !kind.equals("called")
+                && !kind.equals("file");
     }
 
     /** テーブル名・列名の * と ? を正規表現にする。大文字と小文字は区別しない。 */
@@ -223,6 +224,11 @@ public final class SearchQuery {
     }
 
     /** テーブル名を比べる形にする。引用符を外して小文字にする。 */
+    /** ファイルの条件で比べるパス。区切りを / にそろえ、大文字と小文字を区別しない。 */
+    static String filePath(String path) {
+        return path.replace('\\', '/').toLowerCase(Locale.ROOT);
+    }
+
     public static String normalizeName(String name) {
         return name == null ? "" : name.replace("`", "").replace("\"", "").replace("[", "").replace("]", "")
                 .toLowerCase(Locale.ROOT);
@@ -326,6 +332,17 @@ public final class SearchQuery {
                 for (String value : f.values()) {
                     String v = value.toLowerCase(Locale.ROOT);
                     if (v.equals("ok") ? a.parsed() : v.equals("ng") && !a.parsed()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case "file" -> {
+                String path = filePath(s.relativePath());
+                for (String value : f.values()) {
+                    String v = filePath(value);
+                    if (path.equals(v) || path.startsWith(v.endsWith("/") ? v : v + "/")
+                            || globToPattern(v).matcher(path).matches()) {
                         return true;
                     }
                 }

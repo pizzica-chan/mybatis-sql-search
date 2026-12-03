@@ -284,7 +284,20 @@ final class ExprEvaluator {
         }
         for (MethodDeclaration md : ctx.type().getMethodsByName(name)) {
             if (md.getParameters().size() == args.size() && md.getBody().isPresent()) {
-                return evalMethod(md, ctx.withMethod(md));
+                // build("users") のように渡した値を、呼ばれたメソッドの引数の値にする
+                Map<String, String> bound = new HashMap<>();
+                for (int i = 0; i < args.size(); i++) {
+                    bound.put(md.getParameter(i).getNameAsString(), eval(args.get(i), ctx));
+                }
+                Map<String, String> saved = new HashMap<>(overrides);
+                overrides.clear();
+                overrides.putAll(bound);
+                try {
+                    return evalMethod(md, ctx.withMethod(md));
+                } finally {
+                    overrides.clear();
+                    overrides.putAll(saved);
+                }
             }
         }
         return unknown(m);
@@ -378,6 +391,32 @@ final class ExprEvaluator {
     }
 
     /**
+     * new StringJoiner(区切り, 前, 後) で作った変数の値。そのあとの add の値を、書いた順に区切りでつなげる。
+     * StringJoiner でなければ空。
+     */
+    private Optional<String> joinerValue(VariableDeclarator v, Ctx ctx) {
+        if (v.getInitializer().isEmpty() || !(v.getInitializer().get() instanceof ObjectCreationExpr o)
+                || !o.getType().getNameAsString().equals("StringJoiner") || o.getArguments().isEmpty()) {
+            return Optional.empty();
+        }
+        String delimiter = eval(o.getArgument(0), ctx);
+        String prefix = o.getArguments().size() == 3 ? eval(o.getArgument(1), ctx) : "";
+        String suffix = o.getArguments().size() == 3 ? eval(o.getArgument(2), ctx) : "";
+        String name = v.getNameAsString();
+        long declared = position(v);
+        List<MethodCallExpr> adds = new ArrayList<>(ctx.method().findAll(MethodCallExpr.class,
+                m -> m.getNameAsString().equals("add") && m.getArguments().size() == 1 && m.getScope().isPresent()
+                        && m.getScope().get() instanceof NameExpr n && n.getNameAsString().equals(name)
+                        && position(m) > declared));
+        adds.sort(Comparator.comparingLong(ExprEvaluator::position));
+        List<String> parts = new ArrayList<>();
+        for (MethodCallExpr add : adds) {
+            parts.add(eval(add.getArgument(0), ctx));
+        }
+        return Optional.of(prefix + String.join(delimiter, parts) + suffix);
+    }
+
+    /**
      * ローカル変数の値。初期値に、そのあとの += と append を書いた順に足していく。
      * if の中の += も足すので、すべての条件が成り立ったときの値になる。
      */
@@ -389,6 +428,10 @@ final class ExprEvaluator {
         String name = v.getNameAsString();
         String previous = overrides.get(name);
         try {
+            Optional<String> joined = joinerValue(v, ctx);
+            if (joined.isPresent()) {
+                return joined.get();
+            }
             String value = v.getInitializer().map(init -> eval(init, ctx)).orElse("");
             long declared = position(v);
             List<Node> mutations = new ArrayList<>();

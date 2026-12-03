@@ -82,7 +82,7 @@ public final class JavaSources {
         }
     }
 
-    static String decode(byte[] bytes) {
+    public static String decode(byte[] bytes) {
         int offset = bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB
                 && (bytes[2] & 0xFF) == 0xBF ? 3 : 0;
         CharsetDecoder utf8 = StandardCharsets.UTF_8.newDecoder()

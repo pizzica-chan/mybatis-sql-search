@@ -304,7 +304,7 @@ public final class MapperScanner {
     }
 
     /** XML 宣言の encoding に従って文字列にする。指定が無いか不明なら UTF-8 とみなす。 */
-    static String decode(byte[] bytes) {
+    public static String decode(byte[] bytes) {
         int offset = 0;
         if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
             offset = 3;

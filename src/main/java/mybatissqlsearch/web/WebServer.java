@@ -144,6 +144,8 @@ final class WebServer {
                 case "/api/tables" -> sendJson(ex, 200, tables(params, MAX_TABLE_ROWS));
                 case "/api/columns" -> sendJson(ex, 200, columns(params, MAX_TABLE_ROWS));
                 case "/api/schema" -> sendJson(ex, 200, schema());
+                case "/api/files" -> sendJson(ex, 200, files(params));
+                case "/api/file" -> file(ex, params);
                 case "/api/statement" -> statement(ex, params);
                 case "/api/warnings" -> warnings(ex);
                 case "/api/export" -> export(ex, params);
@@ -296,31 +298,41 @@ final class WebServer {
                 matched.add(i);
             }
         }
+        // limit=0 なら件数だけを返す（条件を組み立てる画面で、当てはまる文の数を表示するのに使う）
+        int limit = MAX_HITS;
+        try {
+            limit = Math.max(0, Math.min(MAX_HITS, Integer.parseInt(params.getOrDefault("limit", "" + MAX_HITS))));
+        } catch (NumberFormatException e) {
+            // 数でなければ上限まで返す
+        }
         // 上限で切る前に並べ替える。画面で並べ替えると、返した上限の件数の中だけが並ぶ
-        sortMatches(matched, list, params.getOrDefault("sort", "file"));
+        if (limit > 0) {
+            sortMatches(matched, list, params.getOrDefault("sort", "file"));
+        }
         int total = matched.size();
         List<Map<String, Object>> hits = new ArrayList<>();
         for (int i : matched) {
             SqlStatement s = list.get(i);
-            if (hits.size() < MAX_HITS) {
-                SearchQuery.Snippet snippet = query.snippet(s.searchText(), 40, 100);
-                Map<String, Object> h = new LinkedHashMap<>();
-                h.put("idx", i);
-                h.put("type", s.type());
-                h.put("namespace", s.namespace());
-                h.put("id", s.id());
-                h.put("source", s.source().name());
-                h.put("sourceLabel", s.source().label());
-                h.put("databaseId", s.databaseId());
-                h.put("parsed", s.analysis().parsed());
-                h.put("heuristic", s.analysis().heuristic());
-                h.put("tables", tablesJson(s.analysis()));
-                h.put("file", s.relativePath());
-                h.put("line", s.startLine());
-                h.put("snippet", snippet.text());
-                h.put("ranges", snippet.ranges());
-                hits.add(h);
+            if (hits.size() >= limit) {
+                break;
             }
+            SearchQuery.Snippet snippet = query.snippet(s.searchText(), 40, 100);
+            Map<String, Object> h = new LinkedHashMap<>();
+            h.put("idx", i);
+            h.put("type", s.type());
+            h.put("namespace", s.namespace());
+            h.put("id", s.id());
+            h.put("source", s.source().name());
+            h.put("sourceLabel", s.source().label());
+            h.put("databaseId", s.databaseId());
+            h.put("parsed", s.analysis().parsed());
+            h.put("heuristic", s.analysis().heuristic());
+            h.put("tables", tablesJson(s.analysis()));
+            h.put("file", s.relativePath());
+            h.put("line", s.startLine());
+            h.put("snippet", snippet.text());
+            h.put("ranges", snippet.ranges());
+            hits.add(h);
         }
         m.put("generation", snap.generation());
         m.put("total", total);
@@ -632,6 +644,110 @@ final class WebServer {
         m.put("truncated", counts.size() > rows.size());
         m.put("rows", rows);
         return m;
+    }
+
+    /**
+     * 文のあるファイルの一覧。ファイルごとに、文の数と、検索に一致した文の数を返す。
+     * 左端のファイルの一覧に使う。
+     */
+    private Map<String, Object> files(Map<String, String> params) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        AppState.Snapshot snap = state.snapshot();
+        if (snap == null) {
+            m.put("generation", 0);
+            m.put("files", List.of());
+            return m;
+        }
+        SearchQuery query;
+        try {
+            query = query(params);
+        } catch (PatternSyntaxException e) {
+            query = null;
+        }
+        Map<String, int[]> counts = new java.util.TreeMap<>(WebServer::compareNatural);
+        for (SqlStatement s : snap.result().statements()) {
+            int[] c = counts.computeIfAbsent(s.relativePath(), k -> new int[2]);
+            c[0]++;
+            if (query == null || query.matches(s)) {
+                c[1]++;
+            }
+        }
+        List<Map<String, Object>> files = new ArrayList<>();
+        for (Map.Entry<String, int[]> e : counts.entrySet()) {
+            Map<String, Object> f = new LinkedHashMap<>();
+            f.put("path", e.getKey().replace('\\', '/'));
+            f.put("total", e.getValue()[0]);
+            f.put("hits", e.getValue()[1]);
+            files.add(f);
+        }
+        m.put("generation", snap.generation());
+        m.put("files", files);
+        return m;
+    }
+
+    /** 表示するファイルの大きさの上限 */
+    private static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+    /** 文のあるファイルの中身と、そのファイルの文の行の範囲。読み込んだ文のファイルだけを返す。 */
+    private void file(HttpExchange ex, Map<String, String> params) throws IOException {
+        AppState.Snapshot snap = state.snapshot();
+        long gen = parseLong(params.get("gen"), -1);
+        if (snap == null || gen != snap.generation()) {
+            sendJson(ex, 409, Map.of("error", "stale"));
+            return;
+        }
+        String path = params.getOrDefault("path", "").replace('\\', '/');
+        SearchQuery query;
+        try {
+            query = query(params);
+        } catch (PatternSyntaxException e) {
+            query = SearchQuery.compile("", options(params));
+        }
+        List<SqlStatement> list = snap.result().statements();
+        List<Map<String, Object>> statements = new ArrayList<>();
+        Path file = null;
+        for (int i = 0; i < list.size(); i++) {
+            SqlStatement s = list.get(i);
+            if (!s.relativePath().replace('\\', '/').equals(path)) {
+                continue;
+            }
+            file = s.file();
+            Map<String, Object> st = new LinkedHashMap<>();
+            st.put("idx", i);
+            st.put("type", s.type());
+            st.put("id", s.id());
+            st.put("source", s.source().name());
+            st.put("startLine", s.startLine());
+            st.put("endLine", s.endLine());
+            st.put("match", query.matches(s));
+            statements.add(st);
+        }
+        if (file == null) {
+            sendJson(ex, 404, Map.of("error", "ファイルが見つかりません: " + path));
+            return;
+        }
+        byte[] bytes;
+        try {
+            if (Files.size(file) > MAX_FILE_BYTES) {
+                sendJson(ex, 413, Map.of("error", "ファイルが大きすぎるので表示しません（"
+                        + (MAX_FILE_BYTES / 1024 / 1024) + " MB まで）: " + path));
+                return;
+            }
+            bytes = Files.readAllBytes(file);
+        } catch (IOException e) {
+            sendJson(ex, 500, Map.of("error", "ファイルを読み込めません: " + e.getMessage()));
+            return;
+        }
+        boolean xml = path.toLowerCase(java.util.Locale.ROOT).endsWith(".xml");
+        String text = xml ? mybatissqlsearch.core.MapperScanner.decode(bytes)
+                : mybatissqlsearch.javasrc.JavaSources.decode(bytes);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("path", path);
+        m.put("file", file.toString());
+        m.put("lang", xml ? "xml" : "java");
+        m.put("content", textWithRanges(text.replace("\r\n", "\n").replace('\r', '\n'), query));
+        m.put("statements", statements);
+        sendJson(ex, 200, m);
     }
 
     private static Map<String, Object> textWithRanges(String text, SearchQuery query) {

@@ -86,6 +86,69 @@ class WebServerTest {
     }
 
     @Test
+    void searchWithLimitZeroReturnsOnlyTheCount() throws Exception {
+        String full = get("/api/search?q=" + enc("tenant_id"), token).body();
+        String count = get("/api/search?q=" + enc("tenant_id") + "&limit=0", token).body();
+        Matcher total = Pattern.compile("\"total\":(\\d+)").matcher(full);
+        assertTrue(total.find(), full);
+        assertTrue(count.contains("\"total\":" + total.group(1) + ","), count);
+        assertTrue(count.contains("\"hits\":[]"), count);
+    }
+
+    @Test
+    void filesListsStatementFilesWithHitCounts() throws Exception {
+        String body = get("/api/files?q=" + enc("table:products"), token).body();
+        assertTrue(body.contains("{\"path\":\"com/example/ProductMapper.xml\",\"total\":"), body);
+        Matcher m = Pattern.compile("\"path\":\"com/example/UserMapper.xml\",\"total\":(\\d+),\"hits\":(\\d+)")
+                .matcher(body);
+        assertTrue(m.find(), body);
+        assertEquals("0", m.group(2), body);
+        assertTrue(Integer.parseInt(m.group(1)) > 0, body);
+    }
+
+    @Test
+    void fileReturnsContentAndStatementLines() throws Exception {
+        String gen = generation();
+        String body = get("/api/file?gen=" + gen + "&path=" + enc("com/example/UserMapper.xml")
+                + "&q=" + enc("users"), token).body();
+        assertTrue(body.contains("\"lang\":\"xml\""), body);
+        assertTrue(body.contains("mapper namespace="), body);
+        assertTrue(body.contains("\"startLine\":"), body);
+        assertTrue(body.contains("\"match\":true"), body);
+        assertTrue(body.contains("\"ranges\":[["), body);
+        // 読み込んだ文のファイルのほかは返さない
+        assertEquals(404, get("/api/file?gen=" + gen + "&path=" + enc("config/db.properties"), token).statusCode());
+        assertEquals(404, get("/api/file?gen=" + gen + "&path=" + enc("../../pom.xml"), token).statusCode());
+        assertEquals(409, get("/api/file?gen=999&path=" + enc("com/example/UserMapper.xml"), token).statusCode());
+    }
+
+    @Test
+    void fileFilterMatchesFilesAndFolders() throws Exception {
+        String one = get("/api/search?q=" + enc("file:com/example/UserMapper.xml") + "&limit=0", token).body();
+        String files = get("/api/files", token).body();
+        Matcher m = Pattern.compile("\"path\":\"com/example/UserMapper.xml\",\"total\":(\\d+)").matcher(files);
+        assertTrue(m.find(), files);
+        assertTrue(one.contains("\"total\":" + m.group(1) + ","), one);
+        String folder = get("/api/search?q=" + enc("file:com\\example") + "&limit=0", token).body();
+        String broken = get("/api/search?q=" + enc("-file:com/example") + "&limit=0", token).body();
+        String all = get("/api/search?limit=0", token).body();
+        Matcher a = Pattern.compile("\"total\":(\\d+)").matcher(all);
+        Matcher f = Pattern.compile("\"total\":(\\d+)").matcher(folder);
+        Matcher b = Pattern.compile("\"total\":(\\d+)").matcher(broken);
+        assertTrue(a.find() && f.find() && b.find(), all + folder + broken);
+        assertEquals(Integer.parseInt(a.group(1)), Integer.parseInt(f.group(1)) + Integer.parseInt(b.group(1)));
+        assertTrue(Integer.parseInt(b.group(1)) > 0, broken);
+        String glob = get("/api/search?q=" + enc("file:*Product*") + "&limit=0", token).body();
+        assertTrue(!glob.contains("\"total\":0,"), glob);
+    }
+
+    private static String generation() throws Exception {
+        Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(get("/api/state", token).body());
+        assertTrue(gen.find());
+        return gen.group(1);
+    }
+
+    @Test
     void invalidRegexIsReported() throws Exception {
         String body = get("/api/search?mode=regex&q=" + enc("(abc"), token).body();
         assertTrue(body.contains("\"error\":\"正規表現が正しくありません"), body);

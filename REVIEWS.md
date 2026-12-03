@@ -32,3 +32,20 @@
   - 画面に渡す検索結果のデータに、画面で使っていない呼び出し元の数が入っていた
   - 呼び出し元の説明（画面のツールチップと README）が、エディタを設定していなくても行を開くように読めた
   - CRUD の表の「構文解析できなかった文」の数に SQL が空の文が入らず、「その文を見る」で出る `parse:ng` の件数と合わなかった。数え方を `parse:ng` と同じにし、注記を直した
+
+## 2026-12-04 MyBatis の書き方の組み合わせのチェック
+
+- 観点: 技術的な正しさ（MyBatis 3.5.14 が組み立てる SQL との突き合わせ）、要素の組み合わせ、便利な要素を使わない書き方
+- 範囲: `SqlResolver`、`XmlLoader`、`SqlBuilderRenderer`、`ExprEvaluator`、`CallerFinder`。テストの依存に入れた MyBatis 3.5.14 と、mapper XML の 57 文（where・set・trim・foreach・choose・include・bind の組み合わせ、`<where>` の代わりに `<trim>` や `WHERE 1=1` を使う書き方、CDATA、DTD の実体参照、mybatis-config.xml の値を使う属性）と、アノテーションと Provider の 20 文で突き合わせた。choose を使わずに、同時には真にならない if を並べた 8 文は、構文解析の結果を確かめた。Java のファイル 3,000 個で、読み込みの時間とメモリを確かめた。XML 以外の lang（Velocity、Thymeleaf など）、iBATIS 2 の sqlMap、MyBatis Dynamic SQL、MyBatis-Plus などのライブラリが組み立てる SQL は対象外
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 11 件。10 件を直した（この記録と同じコミット）。1 件は直さない（理由: Provider の三項演算子は、実行時の条件が分からないので、条件が成り立つ側の値だけを使う。README の「Provider の SQL の推定」に書いた）
+  - include の `<property>` の `${...}` を、参照先の中の要素の属性（`<trim prefix="${kw}">`、`<foreach open="${open}">` など）で置き換えていなかった
+  - MyBatis は `<where>`、`<set>`、`<trim>` の中の部品を空白を入れずにつなげるので、`<if test="a">x = 1</if><if test="b">AND y = 2</if>` は `x = 1AND y = 2` になる。この SQL を、空白を入れた正しい SQL として表示していた。MyBatis と同じに展開して、警告するようにした
+  - `AND(` のように後ろに空白の無い `AND` は `<where>` で取り除かれないのに、知らせていなかった。警告するようにした
+  - CDATA と前後のテキストを 1 つにつないでいた。MyBatis と同じく別の部品にして、間に空白を入れるようにした
+  - choose を使わずに、同時には真にならない if（`sort == 'asc'` と `sort == 'desc'` など）を並べた文で、構文解析に失敗したり、`FROM a_items b_items` の `b_items` を別名と読んでテーブルを見落としたりした。if を 1 つずつ選んで構文解析するようにした
+  - Provider で、副問い合わせを別の `new SQL()` で組み立てると、その SELECT と FROM が外側の SQL に混ざった
+  - Provider で、同じクラスのメソッドに渡した値（`build("t2")` の `"t2"`）を使わず、`${table}` と表示していた
+  - Provider の `StringJoiner` を読めなかった
+  - Provider で、SQL ビルダーを引数に渡したメソッドの中で足した条件が抜けた
+  - mapper インターフェースを継承したインターフェース（`UserMapper extends BaseMapper<User>`）からの呼び出しを、継承元の文の呼び出し元に数えていなかった

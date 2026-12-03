@@ -15,6 +15,7 @@ import org.xml.sax.InputSource;
 import org.xml.sax.Locator;
 import org.xml.sax.SAXException;
 import org.xml.sax.XMLReader;
+import org.xml.sax.ext.LexicalHandler;
 import org.xml.sax.helpers.DefaultHandler;
 
 /** XML を行番号付きの {@link XNode} の木として読む。DTD はネットワークから取りに行かない。 */
@@ -41,6 +42,11 @@ public final class XmlLoader {
         reader.setEntityResolver((publicId, sysId) -> new InputSource(new StringReader("")));
         reader.setContentHandler(handler);
         reader.setErrorHandler(handler);
+        try {
+            reader.setProperty("http://xml.org/sax/properties/lexical-handler", handler);
+        } catch (SAXException ignored) {
+            // CDATA の区切りが分からなくても読み込みは続ける
+        }
         InputSource source = new InputSource(new ByteArrayInputStream(content));
         source.setSystemId(systemId);
         reader.parse(source);
@@ -55,7 +61,11 @@ public final class XmlLoader {
         }
     }
 
-    private static final class Handler extends DefaultHandler {
+    /**
+     * CDATA の区切りでテキストを分ける。MyBatis は CDATA と前後のテキストを別の部品として扱い、部品の間に空白を入れるので、
+     * それに合わせる。コメントでは区切らない（MyBatis もコメントを除いたうえで前後のテキストを 1 つにつなげる）。
+     */
+    private static final class Handler extends DefaultHandler implements LexicalHandler {
         private final Deque<XNode> stack = new ArrayDeque<>();
         private final StringBuilder pendingText = new StringBuilder();
         private int pendingTextLine = -1;
@@ -107,6 +117,36 @@ public final class XmlLoader {
                 stack.peek().addChild(XNode.text(pendingText.toString(), pendingTextLine));
             }
             pendingText.setLength(0);
+        }
+
+        @Override
+        public void startCDATA() {
+            flushText();
+        }
+
+        @Override
+        public void endCDATA() {
+            flushText();
+        }
+
+        @Override
+        public void startDTD(String name, String publicId, String systemId) {
+        }
+
+        @Override
+        public void endDTD() {
+        }
+
+        @Override
+        public void startEntity(String name) {
+        }
+
+        @Override
+        public void endEntity(String name) {
+        }
+
+        @Override
+        public void comment(char[] ch, int start, int length) {
         }
 
         @Override

@@ -4,6 +4,7 @@ import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.CallableDeclaration;
+import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.InitializerDeclaration;
 import com.github.javaparser.ast.body.Parameter;
@@ -63,7 +64,12 @@ public final class CallerFinder {
     private final Map<String, Set<String>> namespacesBySimple = new HashMap<>();
     /** namespace から、その mapper の文の id へ */
     private final Map<String, Set<String>> idsByNamespace = new HashMap<>();
-    private final Pattern mapperNames;
+    /**
+     * mapper インターフェースを継承したインターフェースから、継承元の namespace へ。MyBatis は継承したメソッドの文を
+     * 継承したインターフェースの namespace でも登録するので、userMapper.findById() で BaseMapper の findById が動く
+     */
+    private final Map<String, Set<String>> superOf = new HashMap<>();
+    private Pattern mapperNames;
 
     /** 型の名前が分からない宣言を表す（同じ名前の外側の宣言を探さないようにする） */
     private static final String UNKNOWN = "";
@@ -86,8 +92,75 @@ public final class CallerFinder {
             namespacesBySimple.computeIfAbsent(ns.substring(ns.lastIndexOf('.') + 1), k -> new LinkedHashSet<>())
                     .add(ns);
         }
-        this.mapperNames = namespacesBySimple.isEmpty() ? null : Pattern.compile("\\b(?:"
+        this.mapperNames = namesPattern();
+    }
+
+    private Pattern namesPattern() {
+        return namespacesBySimple.isEmpty() ? null : Pattern.compile("\\b(?:"
                 + namespacesBySimple.keySet().stream().map(Pattern::quote).collect(Collectors.joining("|")) + ")\\b");
+    }
+
+    /**
+     * mapper インターフェースを継承したインターフェースを探す。継承の継承もたどれるように、見つからなくなるまで繰り返す。
+     */
+    private void findSubInterfaces(List<Path> javaFiles) {
+        List<Path> candidates = new ArrayList<>();
+        for (Path file : javaFiles) {
+            String text = sources.textOnce(file);
+            if (text.contains("interface") && text.contains("extends")) {
+                candidates.add(file);
+            }
+        }
+        for (int round = 0; round < 5 && !candidates.isEmpty(); round++) {
+            boolean found = false;
+            for (Path file : candidates) {
+                if (!mapperNames.matcher(sources.textOnce(file)).find()) {
+                    continue;
+                }
+                Optional<CompilationUnit> unit;
+                try {
+                    unit = sources.parseOnce(file);
+                } catch (RuntimeException | StackOverflowError e) {
+                    continue;
+                }
+                if (unit.isEmpty()) {
+                    continue;
+                }
+                String pkg = unit.get().getPackageDeclaration().map(d -> d.getNameAsString()).orElse("");
+                for (ClassOrInterfaceDeclaration type : unit.get().findAll(ClassOrInterfaceDeclaration.class,
+                        ClassOrInterfaceDeclaration::isInterface)) {
+                    String name = type.getFullyQualifiedName().orElse(pkg.isEmpty()
+                            ? type.getNameAsString() : pkg + "." + type.getNameAsString());
+                    for (ClassOrInterfaceType ext : type.getExtendedTypes()) {
+                        for (String base : namespaces(unit.get(), ext.getNameWithScope())) {
+                            if (!base.equals(name) && superOf.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(base)) {
+                                found = true;
+                                namespacesBySimple.computeIfAbsent(type.getNameAsString(), k -> new LinkedHashSet<>())
+                                        .add(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                break;
+            }
+            mapperNames = namesPattern();
+        }
+    }
+
+    /** namespace の mapper の、method の名前の文。その mapper に無ければ、継承元の文。 */
+    private Set<String> statementsOf(String namespace, String method, int depth) {
+        if (idsByNamespace.getOrDefault(namespace, Set.of()).contains(method)) {
+            return Set.of(namespace + "." + method);
+        }
+        Set<String> result = new LinkedHashSet<>();
+        if (depth < 10) {
+            for (String base : superOf.getOrDefault(namespace, Set.of())) {
+                result.addAll(statementsOf(base, method, depth + 1));
+            }
+        }
+        return result;
     }
 
     /** ファイルを調べて、「namespace.id」ごとに呼び出し元を返す。 */
@@ -96,6 +169,7 @@ public final class CallerFinder {
         if (mapperNames == null) {
             return out;
         }
+        findSubInterfaces(javaFiles);
         int count = 0;
         for (Path file : javaFiles) {
             count++;
@@ -149,8 +223,8 @@ public final class CallerFinder {
                 && call.getArgument(0) instanceof StringLiteralExpr s) {
             String id = s.asString();
             int dot = id.lastIndexOf('.');
-            if (dot > 0 && idsByNamespace.getOrDefault(id.substring(0, dot), Set.of()).contains(id.substring(dot + 1))) {
-                result.add(id);
+            if (dot > 0) {
+                result.addAll(statementsOf(id.substring(0, dot), id.substring(dot + 1), 0));
             }
         }
         if (call.getScope().isPresent()) {
@@ -167,9 +241,7 @@ public final class CallerFinder {
         }
         Set<String> result = new LinkedHashSet<>();
         for (String ns : namespaces(unit, type)) {
-            if (idsByNamespace.getOrDefault(ns, Set.of()).contains(method)) {
-                result.add(ns + "." + method);
-            }
+            result.addAll(statementsOf(ns, method, 0));
         }
         return result;
     }
@@ -317,7 +389,7 @@ public final class CallerFinder {
     /** 型の名前を、import とパッケージから namespace に結び付ける。 */
     private Set<String> namespaces(CompilationUnit unit, String type) {
         if (type.contains(".")) {
-            return idsByNamespace.containsKey(type) ? Set.of(type) : Set.of();
+            return idsByNamespace.containsKey(type) || superOf.containsKey(type) ? Set.of(type) : Set.of();
         }
         Set<String> candidates = namespacesBySimple.getOrDefault(type, Set.of());
         if (candidates.isEmpty()) {

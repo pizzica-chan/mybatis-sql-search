@@ -1,11 +1,16 @@
 package mybatissqlsearch.javasrc;
 
 import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -29,25 +34,127 @@ final class SqlBuilderRenderer {
     private SqlBuilderRenderer() {
     }
 
+    /** SQL ビルダーの呼び出しと、その引数を評価する場所。 */
+    private record Step(MethodCallExpr call, ExprEvaluator.Ctx ctx) {
+    }
+
     /** ノードの中の SQL ビルダーの呼び出しを SQL にする。SELECT などの呼び出しが無ければ空を返す。 */
     static Optional<String> render(Node scope, ExprEvaluator evaluator, ExprEvaluator.Ctx ctx) {
-        List<MethodCallExpr> calls = new ArrayList<>(scope.findAll(MethodCallExpr.class,
-                m -> METHODS.contains(m.getNameAsString())));
-        if (calls.stream().noneMatch(m -> MAIN.contains(m.getNameAsString()))) {
+        List<Step> steps = steps(scope, ctx, 0);
+        if (steps.stream().noneMatch(s -> MAIN.contains(s.call().getNameAsString()))) {
             return Optional.empty();
         }
-        // a().b() のようにつなげた呼び出しも、メソッド名の位置で並べれば書いた順になる
-        calls.sort(Comparator.comparing(m -> m.getName().getBegin().map(p -> p.line * 100000L + p.column).orElse(0L)));
-
         Builder b = new Builder();
-        for (MethodCallExpr m : calls) {
+        for (Step step : steps) {
             List<String> args = new ArrayList<>();
-            for (Expression a : m.getArguments()) {
-                args.add(evaluator.eval(a, ctx));
+            for (Expression a : step.call().getArguments()) {
+                args.add(evaluator.eval(a, step.ctx()));
             }
-            b.add(m.getNameAsString(), args);
+            b.add(step.call().getNameAsString(), args);
         }
         return Optional.of(b.sql());
+    }
+
+    /**
+     * SQL ビルダーの呼び出しを、書いた順に並べる。ビルダーを引数に渡した同じクラスのメソッド
+     * （{@code addConditions(sql, p)} のような、共通の条件を足すメソッド）の中の呼び出しも、呼んだ位置に入れる。
+     */
+    private static List<Step> steps(Node scope, ExprEvaluator.Ctx ctx, int depth) {
+        List<MethodCallExpr> calls = new ArrayList<>(scope.findAll(MethodCallExpr.class,
+                m -> METHODS.contains(m.getNameAsString())));
+        // 副問い合わせを別の new SQL() で組み立てた呼び出しは、それを渡した引数を評価するときに組み立てるので、ここでは除く
+        List<MethodCallExpr> all = List.copyOf(calls);
+        calls.removeIf(m -> insideBuilderArgument(m, scope) || assignedToVariableUsedInArgument(m, all));
+        List<Map.Entry<Long, List<Step>>> items = new ArrayList<>();
+        for (MethodCallExpr m : calls) {
+            items.add(Map.entry(position(m), List.of(new Step(m, ctx))));
+        }
+        if (depth < 3 && ctx.type() != null) {
+            for (MethodCallExpr call : scope.findAll(MethodCallExpr.class, m -> !METHODS.contains(m.getNameAsString())
+                    && (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr))) {
+                for (MethodDeclaration md : ctx.type().getMethodsByName(call.getNameAsString())) {
+                    if (md != ctx.method() && md.getBody().isPresent() && passesBuilder(md, call)) {
+                        List<Step> inner = steps(md.getBody().get(), ctx.withMethod(md), depth + 1);
+                        if (!inner.isEmpty()) {
+                            items.add(Map.entry(position(call), inner));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // a().b() のようにつなげた呼び出しも、メソッド名の位置で並べれば書いた順になる
+        items.sort(Map.Entry.comparingByKey());
+        List<Step> steps = new ArrayList<>();
+        for (Map.Entry<Long, List<Step>> item : items) {
+            steps.addAll(item.getValue());
+        }
+        return steps;
+    }
+
+    private static long position(MethodCallExpr m) {
+        return m.getName().getBegin().map(p -> p.line * 100000L + p.column).orElse(0L);
+    }
+
+    /** 呼び出しが、SQL ビルダーの変数を、型が SQL の引数に渡していれば true。 */
+    private static boolean passesBuilder(MethodDeclaration md, MethodCallExpr call) {
+        if (md.getParameters().size() != call.getArguments().size()) {
+            return false;
+        }
+        for (int i = 0; i < call.getArguments().size(); i++) {
+            String type = md.getParameter(i).getType().asString().replaceAll("<.*", "");
+            if (call.getArgument(i) instanceof NameExpr && (type.equals("SQL") || type.endsWith(".SQL"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 別の SQL ビルダーの呼び出しの引数の中にある呼び出しなら true。 */
+    private static boolean insideBuilderArgument(Node call, Node scope) {
+        Node child = call;
+        Optional<Node> parent = call.getParentNode();
+        while (parent.isPresent() && child != scope) {
+            if (parent.get() instanceof MethodCallExpr p && METHODS.contains(p.getNameAsString())
+                    && isArgument(p, child)) {
+                return true;
+            }
+            child = parent.get();
+            parent = child.getParentNode();
+        }
+        return false;
+    }
+
+    private static boolean isArgument(MethodCallExpr call, Node node) {
+        for (Expression a : call.getArguments()) {
+            if (a == node) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code String sub = new SQL().SELECT(...).toString();} のように変数に入れたビルダーの呼び出しで、
+     * その変数をほかのビルダーの呼び出しの引数に使っていれば true。
+     */
+    private static boolean assignedToVariableUsedInArgument(MethodCallExpr call, List<MethodCallExpr> all) {
+        Optional<VariableDeclarator> variable = call.findAncestor(VariableDeclarator.class);
+        if (variable.isEmpty() || variable.get().getInitializer().isEmpty()) {
+            return false;
+        }
+        String name = variable.get().getNameAsString();
+        for (MethodCallExpr other : all) {
+            if (other == call || other.findAncestor(VariableDeclarator.class).orElse(null) == variable.get()) {
+                continue;
+            }
+            for (Expression a : other.getArguments()) {
+                if (a.findFirst(NameExpr.class, n -> n.getNameAsString().equals(name)).isPresent()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static final class Builder {

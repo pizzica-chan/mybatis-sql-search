@@ -4,9 +4,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -71,17 +73,40 @@ public final class SqlResolver {
      *               choose の外の when と otherwise を受け付ける（mapper XML では DTD の検証で読み込みエラーになる）
      */
     public Resolved resolve(String namespace, XNode statement, String location, String databaseId, boolean script) {
-        String annotated = new Renderer(namespace, location, databaseId, true, -1, true, script)
+        String annotated = new Renderer(namespace, location, databaseId, true, -1, true, script, Map.of())
                 .renderChildren(statement, configVariables);
-        String plain = new Renderer(namespace, location, databaseId, false, -1, false, script)
+        String plain = new Renderer(namespace, location, databaseId, false, -1, false, script, Map.of())
                 .renderChildren(statement, configVariables);
         List<String> variants = new ArrayList<>();
-        Renderer first = new Renderer(namespace, location, databaseId, false, 0, false, script);
-        variants.add(SqlText.format(first.renderChildren(statement, configVariables)));
-        int count = Math.min(first.maxBranches, MAX_VARIANTS);
-        for (int b = 1; b < count; b++) {
-            Renderer r = new Renderer(namespace, location, databaseId, false, b, false, script);
-            variants.add(SqlText.format(r.renderChildren(statement, configVariables)));
+        Renderer first = new Renderer(namespace, location, databaseId, false, 0, false, script, Map.of());
+        String firstSql = SqlText.format(first.renderChildren(statement, configVariables));
+        Set<String> merged = new LinkedHashSet<>(first.merged);
+        // choose を使わずに、同時には真にならない if を並べていれば、名前に値を 1 つずつ当てて、その値で真になる if だけを残す
+        Map<String, List<IfConditions.Value>> exclusive = IfConditions.exclusiveSubjects(first.tests);
+        int count = first.maxBranches;
+        for (List<IfConditions.Value> values : exclusive.values()) {
+            count = Math.max(count, values.size());
+        }
+        count = Math.min(count, MAX_VARIANTS);
+        if (exclusive.isEmpty()) {
+            variants.add(firstSql);
+        }
+        for (int b = exclusive.isEmpty() ? 1 : 0; b < count; b++) {
+            Map<String, IfConditions.Value> assignment = new HashMap<>();
+            for (Map.Entry<String, List<IfConditions.Value>> e : exclusive.entrySet()) {
+                assignment.put(e.getKey(), e.getValue().get(Math.min(b, e.getValue().size() - 1)));
+            }
+            Renderer r = new Renderer(namespace, location, databaseId, false, b, false, script, assignment);
+            String sql = SqlText.format(r.renderChildren(statement, configVariables));
+            if (!variants.contains(sql)) {
+                variants.add(sql);
+            }
+            merged.addAll(r.merged);
+        }
+        if (!merged.isEmpty()) {
+            warn.accept(location + ": <where>、<set>、<trim> の中に、前後に空白の無い要素があります。MyBatis はこの中の部品の間に"
+                    + "空白を入れないので、組み立てた SQL では「" + String.join("」「", merged)
+                    + "」のように語がつながり、意図した SQL になりません。if などの中身の前後に空白か改行を入れてください");
         }
         return new Resolved(SqlText.format(annotated), SqlText.format(plain), variants);
     }
@@ -103,9 +128,21 @@ public final class SqlResolver {
         private final Deque<String> includeStack = new ArrayDeque<>();
         private final Deque<String> namespaceStack = new ArrayDeque<>();
         private int maxBranches = 1;
+        /**
+         * where、set、trim の中にいる深さ。MyBatis は、この中の部品（テキストや if の中身）を空白を入れずにつなげる
+         * （TrimSqlNode の FilteredDynamicContext）。外では部品の間に空白を 1 つ入れる（DynamicContext）。
+         */
+        private int trimDepth;
+        /** where などの中で、空白を入れずにつなげたためにつながった語（「1AND」など）。 */
+        private final Set<String> merged = new LinkedHashSet<>();
+        /** 名前に当てた値。この値で偽と決まる if は残さない。空なら、すべての if を残す。 */
+        private final Map<String, IfConditions.Value> assignment;
+        /** 展開した if の test。 */
+        private final List<String> tests = new ArrayList<>();
 
         Renderer(String namespace, String location, String databaseId, boolean annotate, int branch,
-                 boolean reportWarnings, boolean script) {
+                 boolean reportWarnings, boolean script, Map<String, IfConditions.Value> assignment) {
+            this.assignment = assignment;
             this.statementNamespace = namespace == null ? "" : namespace;
             this.location = location;
             this.databaseId = databaseId == null ? "" : databaseId;
@@ -119,9 +156,65 @@ public final class SqlResolver {
         String renderChildren(XNode parent, Map<String, String> vars) {
             StringBuilder sb = new StringBuilder();
             for (XNode child : parent.children()) {
-                append(sb, renderNode(child, vars));
+                join(sb, renderNode(child, vars));
             }
             return sb.toString();
+        }
+
+        /**
+         * 部品をつなげる。where などの中で、語と語のあいだに空白が無ければ、MyBatis と同じく空白を入れずにつなげる
+         * （「1」と「AND」で「1AND」になる）。そのほかは、読みやすいように空白を入れる（「#{id}」と「AND」の間など。
+         * MyBatis は空白を入れないが、SQL の意味は変わらない）。条件をコメントで残す表示用の SQL では、いつも空白を入れる。
+         */
+        private void join(StringBuilder sb, String piece) {
+            if (trimDepth == 0 || annotate || !joinsWords(sb, piece)) {
+                append(sb, piece);
+                return;
+            }
+            recordMerge(sb, piece);
+            sb.append(piece);
+        }
+
+        private static boolean joinsWords(CharSequence before, String piece) {
+            return before.length() > 0 && piece != null && !piece.isEmpty()
+                    && isWordChar(before.charAt(before.length() - 1)) && isWordChar(piece.charAt(0));
+        }
+
+        /**
+         * foreach の open、中身、close をつなげる。空白は足さないが、語と語がつながるところは、MyBatis と同じく
+         * where などの外では空白を入れ、中では空白を入れずにつなげる。
+         */
+        private void glue(StringBuilder sb, String piece) {
+            if (joinsWords(sb, piece)) {
+                if (trimDepth == 0 || annotate) {
+                    sb.append(' ');
+                } else {
+                    recordMerge(sb, piece);
+                }
+            }
+            sb.append(piece);
+        }
+
+        /** つながる語（前の部品の最後の語と、次の部品の最初の語）を、警告に出すために残す。 */
+        private void recordMerge(StringBuilder sb, String piece) {
+            int from = sb.length();
+            while (from > 0 && sb.length() - from < 15 && isWordChar(sb.charAt(from - 1))) {
+                from--;
+            }
+            int to = 0;
+            while (to < piece.length() && to < 15 && isWordChar(piece.charAt(to))) {
+                to++;
+            }
+            merged.add(sb.substring(from) + piece.substring(0, to));
+        }
+
+        private String trimmed(XNode node, Map<String, String> vars) {
+            trimDepth++;
+            try {
+                return renderChildren(node, vars);
+            } finally {
+                trimDepth--;
+            }
         }
 
         private String renderNode(XNode node, Map<String, String> vars) {
@@ -132,23 +225,24 @@ public final class SqlResolver {
                 case "include":
                     return renderInclude(node, vars);
                 case "if":
-                    return wrap("IF " + attr(node, "test"), renderChildren(node, vars), "END IF");
+                    return renderIf(node, vars);
                 case "choose":
                     return renderChoose(node, vars);
                 case "where":
-                    return trim(renderChildren(node, vars), "WHERE", WHERE_PREFIXES, null, List.of());
+                    return trim(trimmed(node, vars), "WHERE", WHERE_PREFIXES, null, List.of());
                 case "set":
                     // MyBatis の SetSqlNode は、先頭と末尾のどちらのカンマも取り除く
-                    return trim(renderChildren(node, vars), "SET", List.of(","), null, List.of(","));
+                    return trim(trimmed(node, vars), "SET", List.of(","), null, List.of(","));
                 case "trim":
-                    return trim(renderChildren(node, vars),
-                            node.attr("prefix"), splitOverrides(node.attr("prefixOverrides")),
-                            node.attr("suffix"), splitOverrides(node.attr("suffixOverrides")));
+                    // 属性の ${...} も、include の property と mybatis-config.xml の properties の値で置き換える
+                    return trim(trimmed(node, vars),
+                            attrOrNull(node, "prefix", vars), splitOverrides(attrOrNull(node, "prefixOverrides", vars)),
+                            attrOrNull(node, "suffix", vars), splitOverrides(attrOrNull(node, "suffixOverrides", vars)));
                 case "foreach":
                     return renderForeach(node, vars);
                 case "bind":
                     return annotate
-                            ? comment("BIND " + attr(node, "name") + " = " + attr(node, "value"))
+                            ? comment("BIND " + attr(node, "name", vars) + " = " + attr(node, "value", vars))
                             : "";
                 case "selectKey":
                     return renderSelectKey(node, vars);
@@ -162,9 +256,7 @@ public final class SqlResolver {
                         warn.accept(location + ": choose の外の <" + node.name() + "> は mapper XML では使えません"
                                 + "（実行するとエラーになります）");
                     }
-                    return node.name().equals("when")
-                            ? wrap("IF " + attr(node, "test"), renderChildren(node, vars), "END IF")
-                            : renderChildren(node, vars);
+                    return node.name().equals("when") ? renderIf(node, vars) : renderChildren(node, vars);
                 default:
                     // MyBatis は知らない要素があると読み込みに失敗する（mapper XML は DTD の検証で、
                     // <script> は「Unknown element <b> in SQL statement.」で）
@@ -176,8 +268,17 @@ public final class SqlResolver {
             }
         }
 
+        private String renderIf(XNode node, Map<String, String> vars) {
+            String test = attr(node, "test", vars);
+            tests.add(test);
+            if (!IfConditions.possible(test, assignment)) {
+                return "";
+            }
+            return wrap("IF " + test, renderChildren(node, vars), "END IF");
+        }
+
         private String renderInclude(XNode node, Map<String, String> vars) {
-            String refid = substitute(attr(node, "refid"), vars);
+            String refid = attr(node, "refid", vars);
             Fragment fragment = findFragment(refid, namespaceStack.peek());
             if (fragment == null) {
                 if (reportWarnings) {
@@ -207,7 +308,13 @@ public final class SqlResolver {
             includeStack.push(key);
             namespaceStack.push(fragment.namespace() == null ? "" : fragment.namespace());
             try {
-                String body = SqlText.continueIndent(renderChildren(fragment.node(), newVars));
+                String raw = renderChildren(fragment.node(), newVars);
+                String body = SqlText.continueIndent(raw);
+                if (trimDepth > 0 && !annotate && !raw.isBlank()) {
+                    // 整えるときに消える前後の空白を残す。where などの中では、空白の有無で語がつながるかが変わる
+                    body = (Character.isWhitespace(raw.charAt(0)) ? " " : "") + body
+                            + (Character.isWhitespace(raw.charAt(raw.length() - 1)) ? " " : "");
+                }
                 String head = "INCLUDE " + key
                         + (fragment.databaseId().isEmpty() ? "" : " databaseId=" + fragment.databaseId());
                 return wrap(head, body, "END INCLUDE");
@@ -274,7 +381,7 @@ public final class SqlResolver {
             }
             for (XNode child : branches) {
                 if (annotate) {
-                    append(sb, child.name().equals("when") ? comment("WHEN " + attr(child, "test")) : comment("OTHERWISE"));
+                    append(sb, child.name().equals("when") ? comment("WHEN " + attr(child, "test", vars)) : comment("OTHERWISE"));
                 }
                 append(sb, renderChildren(child, vars));
             }
@@ -287,21 +394,25 @@ public final class SqlResolver {
         private String renderForeach(XNode node, Map<String, String> vars) {
             StringBuilder head = new StringBuilder("FOREACH");
             for (String key : List.of("collection", "item", "index", "separator", "nullable")) {
-                String value = node.attr(key);
+                String value = attrOrNull(node, key, vars);
                 if (value != null) {
                     head.append(' ').append(key).append("=\"").append(value).append('"');
                 }
             }
-            String body = nullToEmpty(node.attr("open")) + renderChildren(node, vars)
-                    + nullToEmpty(node.attr("close"));
-            return wrap(head.toString(), body, "END FOREACH");
+            String open = nullToEmpty(attrOrNull(node, "open", vars));
+            String close = nullToEmpty(attrOrNull(node, "close", vars));
+            String inner = renderChildren(node, vars);
+            StringBuilder body = new StringBuilder(open);
+            glue(body, inner);
+            glue(body, close);
+            return wrap(head.toString(), body.toString(), "END FOREACH");
         }
 
         private String renderSelectKey(XNode node, Map<String, String> vars) {
             if (!annotate) {
                 return "";
             }
-            String inner = new Renderer(statementNamespace, location, databaseId, false, -1, false, script)
+            String inner = new Renderer(statementNamespace, location, databaseId, false, -1, false, script, Map.of())
                     .renderChildren(node, vars);
             StringBuilder head = new StringBuilder("SELECTKEY");
             for (String key : List.of("order", "keyProperty", "keyColumn", "resultType", "statementType")) {
@@ -321,11 +432,16 @@ public final class SqlResolver {
             int start = SqlText.firstCodeIndex(result);
             if (start >= 0) {
                 String upper = result.substring(start).toUpperCase(Locale.ROOT);
+                boolean removed = false;
                 for (String o : prefixOverrides) {
                     if (upper.startsWith(o)) {
                         result = result.substring(0, start) + result.substring(start + o.trim().length());
+                        removed = true;
                         break;
                     }
+                }
+                if (!removed && reportWarnings) {
+                    warnNotRemoved(result.substring(start), prefixOverrides, prefix);
                 }
             }
             int end = SqlText.lastCodeIndex(result);
@@ -349,6 +465,30 @@ public final class SqlResolver {
                 sb.append(' ').append(suffix).append(' ');
             }
             return sb.toString();
+        }
+
+        /**
+         * 「AND(」のように、取り除く語のあとに空白が無いと、MyBatis は取り除かない（prefixOverrides の「AND 」と一致しない）。
+         * そのまま「WHERE AND(...」になるので警告する。
+         */
+        private void warnNotRemoved(String text, List<String> prefixOverrides, String prefix) {
+            String upper = text.toUpperCase(Locale.ROOT);
+            for (String o : prefixOverrides) {
+                String word = o.trim();
+                if (word.isEmpty() || !upper.startsWith(word) || upper.length() == word.length()) {
+                    continue;
+                }
+                char next = upper.charAt(word.length());
+                if (!isWordChar(next) && !Character.isWhitespace(next)) {
+                    // 条件のコメント（/*END IF*/ など）は警告に含めない
+                    String code = SqlText.collapse(text.replaceAll("/\\*.*?\\*/", " "));
+                    String head = code.substring(0, Math.min(code.length(), word.length() + 10)).trim();
+                    warn.accept(location + ": 先頭の「" + head + "」の " + word + " は、あとに空白が無いので MyBatis では取り除かれず、"
+                            + "組み立てた SQL が「" + (prefix == null ? "" : prefix + " ") + head + "」のようになります。"
+                            + word + " のあとに空白を入れてください");
+                    return;
+                }
+            }
         }
 
         private String wrap(String head, String body, String tail) {
@@ -423,6 +563,23 @@ public final class SqlResolver {
 
     private static String attr(XNode node, String key) {
         return nullToEmpty(node.attr(key));
+    }
+
+    private String attr(XNode node, String key, Map<String, String> vars) {
+        return nullToEmpty(attrOrNull(node, key, vars));
+    }
+
+    /**
+     * 属性の値。MyBatis と同じく、${...} を mybatis-config.xml の properties の値と、include の property の値
+     * （include で差し込んだ sql 要素の中だけ）で置き換える。
+     */
+    private String attrOrNull(XNode node, String key, Map<String, String> vars) {
+        String value = node.attr(key);
+        return value == null ? null : substitute(value, vars);
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
     }
 
     private static String nullToEmpty(String s) {

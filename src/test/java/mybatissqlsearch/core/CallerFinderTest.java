@@ -153,4 +153,47 @@ class CallerFinderTest {
         assertEquals(List.of("a/ItemService.java:10 ItemService.all"), where(get(r, "a.ItemMapper.count")));
         assertTrue(get(r, "a.ItemMapper.toDto").callers().isEmpty(), where(get(r, "a.ItemMapper.toDto")).toString());
     }
+
+    /** MyBatis は継承したメソッドの文を、継承したインターフェースの namespace でも登録する。 */
+    @Test
+    void callsThroughSubInterfacesReachTheInheritedStatement() throws Exception {
+        write("base/BaseMapper.java", """
+                package base;
+
+                import org.apache.ibatis.annotations.Select;
+
+                public interface BaseMapper<T> {
+                    @Select("SELECT COUNT(*) FROM t")
+                    long count();
+                }
+                """);
+        write("a/UserMapper.java", """
+                package a;
+
+                import base.BaseMapper;
+
+                public interface UserMapper extends BaseMapper<Object> {
+                }
+                """);
+        write("a/AdminMapper.java", """
+                package a;
+
+                public interface AdminMapper extends UserMapper {
+                }
+                """);
+        write("a/UserService.java", """
+                package a;
+
+                class UserService {
+                    UserMapper userMapper;
+                    AdminMapper adminMapper;
+
+                    long total(org.apache.ibatis.session.SqlSession session) {
+                        return userMapper.count() + adminMapper.count() + session.<Long>selectOne("a.UserMapper.count");
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        assertEquals(List.of("a/UserService.java:8 UserService.total"), where(get(r, "base.BaseMapper.count")));
+    }
 }

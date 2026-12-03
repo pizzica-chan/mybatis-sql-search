@@ -315,6 +315,7 @@ async function runSearch() {
     typeChip(t).querySelector('.count').textContent = r.typeCounts ? r.typeCounts[t] : '';
   }
   renderResults(r);
+  loadFiles();
   if (ui.listView === 'tables') loadTables();
   if (ui.listView === 'columns') loadColumns();
 }
@@ -535,17 +536,96 @@ function builderCondition() {
   return { kind, value, negate };
 }
 
+const CLAUSE_NAMES = { where: 'WHERE', join: 'JOIN', having: 'HAVING', selcol: 'SELECT', group: 'GROUP BY', order: 'ORDER BY', set: 'SET', value: '書き込む値' };
+const OP_NAMES = { table: '使っている', select: '読む', insert: 'に行を作る', update: 'を更新する', delete: 'から行を削除する' };
+
+/** 選んだ内容を、探す文の説明にする */
+function builderSummary() {
+  const table = $('b-table').value.trim();
+  const neg = $('b-negate').checked;
+  if (builderTarget() === 'table') {
+    if (!table) return '';
+    const op = document.querySelector('input[name="b-op"]:checked').value;
+    const verb = op === 'table' ? 'テーブルを使っている' : op === 'select' ? 'テーブルを読む' : `テーブル${OP_NAMES[op]}`;
+    return `${table} ${verb}文${neg ? 'を除いた、残りの文' : ''}を探します。`;
+  }
+  const col = $('b-col').value.trim();
+  if (!table && !col) return '';
+  const target = table ? `${table} テーブルの${col ? ` ${col} 列` : 'どれかの列'}` : `${col} 列`;
+  const kinds = [...$('b-clauses').querySelectorAll('input:checked')].map((i) => CLAUSE_NAMES[i.value]);
+  const where = kinds.length === 0 ? '' : kinds.length === 1 ? withParticle(kinds[0], 'で') : `${kinds.join('・')} のどれかで`;
+  const space = /^[A-Za-z]/.test(where) ? ' ' : '';
+  return `${target}を${space}${where}使っている文${neg ? 'を除いた、残りの文' : ''}を探します。`;
+}
+
+/** 読み込んだ文に出てこないテーブルや列を入れたときの知らせ。なければ空 */
+function builderSchemaHint() {
+  if (!ui.schema) return '';
+  const table = $('b-table').value.trim().toLowerCase();
+  const col = builderTarget() === 'col' ? $('b-col').value.trim().toLowerCase() : '';
+  const tables = ui.schema.tables.filter((t) => {
+    const n = t.name.toLowerCase();
+    return !table || n === table || n.endsWith('.' + table);
+  });
+  if (table && tables.length === 0) return `読み込んだ文に、テーブル ${$('b-table').value.trim()} は出てきません。`;
+  if (col && !tables.some((t) => t.columns.some((c) => c.toLowerCase() === col))) {
+    return table
+      ? `読み込んだ文に、テーブル ${$('b-table').value.trim()} の列 ${$('b-col').value.trim()} は出てきません。`
+      : `読み込んだ文に、列 ${$('b-col').value.trim()} は出てきません。`;
+  }
+  return '';
+}
+
+/** 条件を検索欄に書く形にする */
+function builderToken(c) {
+  return `${c.negate ? '-' : ''}${c.kind}:${/\s/.test(c.value) ? `"${c.value}"` : c.value}`;
+}
+
+let builderCountTimer = null;
+let builderCountSeq = 0;
+
 function updateBuilder() {
+  $('b-summary').textContent = builderSummary();
   const c = builderCondition();
-  $('b-out').textContent = c ? `${c.negate ? '-' : ''}${c.kind}:${/\s/.test(c.value) ? `"${c.value}"` : c.value}` : '';
+  $('b-out').textContent = c ? builderToken(c) : '';
   $('b-add').disabled = !c;
   $('b-hint').textContent = !c
-    ? (builderTarget() === 'table' ? 'テーブルを入れてください。' : 'テーブルか列を入れてください。')
-    : 'すでに検索欄にある条件や検索語と組み合わせて探します（すべての条件に合う文だけを残します）。';
+    ? (builderTarget() === 'table' ? 'テーブルの名前を入れてください。' : 'テーブルか列の名前を入れてください。')
+    : builderSchemaHint();
+  clearTimeout(builderCountTimer);
+  const seq = ++builderCountSeq;
+  if (!c || !ui.generation) {
+    $('b-count').textContent = '';
+    return;
+  }
+  $('b-count').textContent = '当てはまる文を数えています…';
+  builderCountTimer = setTimeout(() => countBuilder(c, seq), 250);
+}
+
+/** 組み立てた条件に当てはまる文の数と、今の検索欄と合わせたときの数を表示する */
+async function countBuilder(c, seq) {
+  const token = builderToken(c);
+  const q = $('q').value.trim();
+  const base = { ...searchParams(), mode: currentMode() === 'regex' ? 'all' : currentMode(), limit: 0 };
+  try {
+    const alone = await api('search', { ...base, q: token });
+    const both = q && !q.split(/\s+/).includes(token) ? await api('search', { ...base, q: `${q} ${token}` }) : null;
+    if (seq !== builderCountSeq) return;
+    if (alone.error || (both && both.error)) {
+      $('b-count').textContent = '';
+      return;
+    }
+    let text = `当てはまる文: ${alone.total} 件`;
+    if (both) text += ` ／ 今の検索欄の「${q}」と合わせると ${both.total} 件`;
+    $('b-count').textContent = text;
+    $('b-count').classList.toggle('zero', (both || alone).total === 0);
+  } catch (e) {
+    if (seq === builderCountSeq) $('b-count').textContent = '';
+  }
 }
 
 function openBuilder() {
-  ensureSchema().then(fillColumnList);
+  ensureSchema().then(() => { fillColumnList(); updateBuilder(); });
   if (!$('b-target').querySelector('[aria-checked="true"]')) setBuilderTarget('col');
   updateBuilder();
   $('builder-dialog').showModal();
@@ -597,7 +677,7 @@ function renderResults(r) {
   }
 }
 
-const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', 'col', 'column', 'source', 'db', 'parse', 'called',
+const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', 'col', 'column', 'source', 'db', 'parse', 'called', 'file',
   'where', 'join', 'cond', 'group', 'groupby', 'having', 'order', 'orderby', 'set', 'value', 'selcol']);
 
 /**
@@ -748,6 +828,7 @@ async function loadDetail(idx) {
 function showDetail(d) {
   $('detail-empty').hidden = !!d;
   $('detail-body').hidden = !d;
+  markCurrentFile();
   if (!d) return;
   const badge = $('d-type');
   badge.textContent = d.type;
@@ -809,6 +890,7 @@ function renderAnalysis(d) {
 function currentText() {
   const d = ui.detail;
   if (!d) return null;
+  if (ui.view === 'file') return ui.fileData ? ui.fileData.content : null;
   if (ui.view === 'raw') return d.raw;
   return $('opt-annotate').checked ? d.annotated : d.plain;
 }
@@ -820,7 +902,11 @@ function renderCode(scrollToFirst) {
     b.setAttribute('aria-selected', String(b.dataset.view === ui.view));
   }
   $('annotate-label').hidden = ui.view !== 'sql';
-  $('copy-btn').textContent = ui.view === 'raw' ? 'ソースをコピー' : 'SQL をコピー';
+  $('copy-btn').textContent = ui.view === 'sql' ? 'SQL をコピー' : 'ソースをコピー';
+  if (ui.view === 'file') {
+    renderFileCode(scrollToFirst);
+    return;
+  }
   const t = currentText();
   let tokens;
   if (ui.view === 'sql') tokens = tokenizeSql(t.text, 0, t.text.length);
@@ -840,6 +926,348 @@ function renderCode(scrollToFirst) {
     code.scrollTop = 0;
     updateMatchPos();
   }
+}
+
+/** 文のファイルの中身を取る。同じファイルと同じ検索なら、前に取ったものを使う。取れなければ null */
+async function ensureFile(path) {
+  const params = searchParams();
+  const key = [ui.generation, path, params.q, params.mode, params.case, params.word, params.ids, params.types].join('\u0001');
+  if (ui.fileData && ui.fileKey === key) return ui.fileData;
+  try {
+    const r = await api('file', { ...params, path, gen: ui.generation });
+    ui.fileData = r;
+    ui.fileKey = key;
+    return r;
+  } catch (e) {
+    if (e.status !== 409) toast(e.message, true);
+    return null;
+  }
+}
+
+/** 選んだ文のファイルの全体を表示する。ファイルの中の文ごとに、頭に文の名前の行を入れる */
+async function renderFileCode(scrollToFirst) {
+  const d = ui.detail;
+  const code = $('code');
+  const data = await ensureFile(normPath(d.relativePath));
+  if (ui.detail !== d || ui.view !== 'file') return;
+  ui.marks = [];
+  if (!data) {
+    code.replaceChildren(el('div', { class: 'code-msg', text: 'ファイルを表示できません。' }));
+    $('match-nav').hidden = true;
+    return;
+  }
+  const t = data.content;
+  const tokens = data.lang === 'java' ? tokenizeJava(t.text) : tokenizeXml(t.text);
+  code.classList.toggle('wrap', $('opt-wrap').checked);
+  code.replaceChildren(buildCodeLines(t.text, tokens, t.ranges, 1));
+  const lines = code.querySelectorAll('.line');
+  let current = null;
+  for (const s of data.statements) {
+    const isCurrent = s.idx === ui.selectedIdx;
+    for (let n = s.startLine; n <= Math.min(s.endLine, lines.length); n++) {
+      lines[n - 1].classList.add(isCurrent ? 'stmt-current' : 'stmt');
+    }
+    const first = lines[s.startLine - 1];
+    if (!first) continue;
+    const label = el('button', {
+      type: 'button', class: 'lens-btn',
+      'data-tip': isCurrent ? '右上に表示している文です。'
+        : `押すと、この文を選びます。${s.match ? '' : '\nこの文は、今の検索に一致しません。'}`,
+      onclick: () => select(s.idx),
+    }, el('span', { class: 'badge t-' + s.type, text: s.type }), el('span', { class: 'mono', text: ' ' + s.id }),
+    s.match ? null : el('span', { class: 'lens-note', text: '（検索に一致しない文）' }));
+    const lens = el('div', { class: 'line lens' + (isCurrent ? ' current' : '') },
+      el('span', { class: 'ln' }), el('span', { class: 'lc' }, label));
+    first.before(lens);
+    if (isCurrent) current = lens;
+  }
+  ui.marks = [...code.querySelectorAll('mark[data-first]')];
+  ui.markPos = -1;
+  $('match-nav').hidden = ui.marks.length === 0;
+  code.scrollLeft = 0;
+  updateMatchPos();
+  if (scrollToFirst !== false && current) {
+    code.scrollTop = current.offsetTop - code.offsetTop - 8;
+  } else if (!current) {
+    code.scrollTop = 0;
+  }
+}
+
+/** パスの区切りを / にそろえる */
+function normPath(path) {
+  return path.replace(/\\/g, '/');
+}
+
+// ---------------------------------------------------------------- ファイルの一覧
+
+let filesSeq = 0;
+
+/** 文のあるファイルの一覧と、ファイルごとの検索に一致した文の数を取り直す */
+async function loadFiles() {
+  if (!ui.generation) {
+    ui.files = [];
+    renderFileTree();
+    return;
+  }
+  const seq = ++filesSeq;
+  let r;
+  try {
+    r = await api('files', searchParams());
+  } catch (e) {
+    return;
+  }
+  if (seq !== filesSeq) return;
+  ui.files = r.files;
+  renderFileTree();
+}
+
+function newFolder(name, path) {
+  return { name, path, dirs: new Map(), files: [], total: 0, hits: 0 };
+}
+
+/** パスの一覧を、フォルダの木にする。フォルダには、中のファイルの文の数を足した数を持たせる */
+function buildFileTree(files) {
+  const root = newFolder('', '');
+  for (const f of files) {
+    const parts = f.path.split('/');
+    let node = root;
+    for (const p of parts.slice(0, -1)) {
+      if (!node.dirs.has(p)) node.dirs.set(p, newFolder(p, node.path ? `${node.path}/${p}` : p));
+      node = node.dirs.get(p);
+      node.total += f.total;
+      node.hits += f.hits;
+    }
+    node.files.push({ ...f, name: parts[parts.length - 1] });
+  }
+  return root;
+}
+
+/** ファイルが無く、中のフォルダが 1 つだけのフォルダは、com/example のように 1 行にまとめる */
+function compactFolder(dir) {
+  while (dir.files.length === 0 && dir.dirs.size === 1) {
+    const [child] = dir.dirs.values();
+    dir = { ...child, name: `${dir.name}/${child.name}` };
+  }
+  return dir;
+}
+
+function fileCountText(n) {
+  return n.hits === n.total ? `文 ${n.total} 件` : `検索に一致した文 ${n.hits} 件 / 文 ${n.total} 件`;
+}
+
+function renderFileTree() {
+  const tree = $('file-tree');
+  const filter = $('files-filter').value.trim().toLowerCase();
+  const hitsOnly = $('files-hits-only').checked;
+  const files = ui.files.filter((f) => (!filter || f.path.toLowerCase().includes(filter)) && (!hitsOnly || f.hits > 0));
+  const rows = [];
+  const filterBtn = (path, what) => el('button', {
+    type: 'button', class: 'ft-filter',
+    'data-tip': `${what}の文だけを、一覧に出します。`, 'data-tip-ex': `file:${path}`,
+    onclick: (e) => { e.stopPropagation(); addFilter('file', path); },
+  }, '絞り込む');
+  // CSP で style 属性は使えないので、字下げの深さはスクリプトから入れる
+  const indent = (row, depth) => {
+    row.style.setProperty('--depth', String(depth));
+    return row;
+  };
+  const walk = (dir, depth) => {
+    const dirs = [...dir.dirs.values()].map(compactFolder).sort((a, b) => nameCollator.compare(a.name, b.name));
+    for (const d of dirs) {
+      // ファイル名で絞り込んでいるときは、見つかったファイルが見えるように、すべて開く
+      const open = !!filter || !ui.closedFolders.has(d.path);
+      const toggle = () => {
+        if (ui.closedFolders.has(d.path)) ui.closedFolders.delete(d.path);
+        else ui.closedFolders.add(d.path);
+        localStorage.setItem('closedFolders', JSON.stringify([...ui.closedFolders]));
+        renderFileTree();
+      };
+      rows.push(indent(el('li', {
+        class: 'ft-row folder' + (d.hits ? '' : ' none'), role: 'treeitem', tabindex: '0',
+        'aria-expanded': String(open),
+        'data-tip': `${d.path}\n${fileCountText(d)}`,
+        onclick: toggle,
+        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } },
+      }, el('span', { class: 'ft-caret', text: open ? '▾' : '▸' }),
+      el('span', { class: 'ft-name', text: d.name }),
+      filterBtn(d.path, 'このフォルダの下のファイル'),
+      el('span', { class: 'ft-count', text: String(d.hits) })), depth));
+      if (open) walk(d, depth + 1);
+    }
+    const sorted = [...dir.files].sort((a, b) => nameCollator.compare(a.name, b.name));
+    for (const f of sorted) {
+      const ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+      rows.push(indent(el('li', {
+        class: 'ft-row file' + (f.hits ? '' : ' none'), role: 'treeitem', tabindex: '0',
+        'data-path': f.path,
+        'data-tip': `${f.path}\n${fileCountText(f)}\n押すと、ファイルの全体を右に表示します。`,
+        onclick: () => showFile(f.path),
+        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); showFile(f.path); } },
+      }, el('span', { class: 'ft-icon ft-' + ext, text: ext === 'xml' ? 'X' : 'J' }),
+      el('span', { class: 'ft-name', text: f.name }),
+      filterBtn(f.path, 'このファイル'),
+      el('span', { class: 'ft-count', text: String(f.hits) })), depth));
+    }
+  };
+  walk(buildFileTree(files), 0);
+  if (rows.length === 0) {
+    rows.push(el('li', { class: 'ft-empty', text: !ui.generation
+      ? 'フォルダを読み込むと、文のあるファイルを表示します。'
+      : (filter || hitsOnly ? '条件に合うファイルがありません。' : '文のあるファイルがありません。') }));
+  }
+  tree.replaceChildren(...rows);
+  const hitFiles = ui.files.filter((f) => f.hits > 0).length;
+  $('files-summary').textContent = ui.generation ? `${hitFiles} / ${ui.files.length}` : '';
+  $('files-summary').title = ui.generation ? `検索に一致した文のあるファイル ${hitFiles} 個 / 文のあるファイル ${ui.files.length} 個` : '';
+  markCurrentFile();
+}
+
+/** 右に表示している文のファイルに、一覧で印を付ける */
+function markCurrentFile() {
+  const path = ui.detail ? normPath(ui.detail.relativePath) : null;
+  for (const li of $('file-tree').querySelectorAll('.ft-row.file')) {
+    li.classList.toggle('current', li.dataset.path === path);
+  }
+}
+
+/** ファイルの全体を右に表示する。ファイルの中の、検索に一致した最初の文（無ければ最初の文）を選ぶ */
+async function showFile(path) {
+  const data = await ensureFile(path);
+  if (!data || !data.statements.length) return;
+  const s = data.statements.find((x) => x.match) || data.statements[0];
+  ui.view = 'file';
+  select(s.idx);
+}
+
+function initFilesPane() {
+  ui.files = [];
+  try {
+    ui.closedFolders = new Set(JSON.parse(localStorage.getItem('closedFolders') || '[]'));
+  } catch (e) {
+    ui.closedFolders = new Set();
+  }
+  const setShown = (shown) => {
+    $('files-pane').hidden = !shown;
+    $('files-splitter').hidden = !shown;
+    $('files-toggle').setAttribute('aria-pressed', String(shown));
+    localStorage.setItem('filesShown', shown ? '1' : '0');
+  };
+  setShown(localStorage.getItem('filesShown') !== '0');
+  $('files-toggle').addEventListener('click', () => setShown($('files-pane').hidden));
+  $('files-filter').addEventListener('input', renderFileTree);
+  $('files-hits-only').addEventListener('change', renderFileTree);
+  $('files-collapse').addEventListener('click', () => {
+    const all = new Set();
+    const walk = (dir) => {
+      for (const d of dir.dirs.values()) {
+        all.add(compactFolder(d).path);
+        walk(d);
+      }
+    };
+    walk(buildFileTree(ui.files));
+    ui.closedFolders = all;
+    localStorage.setItem('closedFolders', JSON.stringify([...all]));
+    renderFileTree();
+  });
+  // 幅を変える
+  const splitter = $('files-splitter');
+  const saved = localStorage.getItem('filesWidth');
+  if (saved) document.documentElement.style.setProperty('--files-w', saved);
+  splitter.addEventListener('pointerdown', (ev) => {
+    splitter.setPointerCapture(ev.pointerId);
+    splitter.classList.add('dragging');
+    const left = $('main').getBoundingClientRect().left;
+    const move = (e) => {
+      const px = Math.max(150, Math.min(520, e.clientX - left));
+      document.documentElement.style.setProperty('--files-w', px + 'px');
+    };
+    const up = () => {
+      splitter.classList.remove('dragging');
+      splitter.removeEventListener('pointermove', move);
+      localStorage.setItem('filesWidth', getComputedStyle(document.documentElement).getPropertyValue('--files-w').trim());
+    };
+    splitter.addEventListener('pointermove', move);
+    splitter.addEventListener('pointerup', up, { once: true });
+  });
+  renderFileTree();
+}
+
+// ---------------------------------------------------------------- ツールチップ（マウスを乗せたときだけ出す）
+
+const tipEl = el('div', { id: 'tip', class: 'tip', role: 'tooltip', hidden: '' });
+let tipTarget = null;
+let tipTimer = null;
+
+/** 説明の文。title は、ブラウザの標準のツールチップと二重に出ないように、data-tip に移す */
+function tipText(target) {
+  if (target.hasAttribute('title')) {
+    const t = target.getAttribute('title');
+    target.removeAttribute('title');
+    if (t) {
+      target.dataset.tip = t;
+      // 読み上げでは、これまでどおり説明として読む
+      target.setAttribute('aria-description', t);
+    }
+  }
+  return target.dataset.tip;
+}
+
+function showTip(target) {
+  const text = tipText(target);
+  if (!text || !target.isConnected) return;
+  const parts = [];
+  if (target.dataset.tipTitle) parts.push(el('strong', { class: 'tip-title', text: target.dataset.tipTitle }));
+  parts.push(el('div', { class: 'tip-text', text }));
+  if (target.dataset.tipEx) {
+    parts.push(el('div', { class: 'tip-ex' }, el('span', { class: 'tip-ex-label', text: '例' }),
+      el('code', { text: target.dataset.tipEx })));
+  }
+  tipEl.replaceChildren(...parts);
+  // モーダルのダイアログは一番手前に出るので、ダイアログの中の要素の説明は、ダイアログの中に置く
+  const host = target.closest('dialog[open]') || document.body;
+  if (tipEl.parentNode !== host) host.append(tipEl);
+  tipEl.hidden = false;
+  // 前の位置のままだと、右端に寄って幅が縮んだ状態で測るので、左上に戻してから測る
+  tipEl.style.left = '0px';
+  tipEl.style.top = '0px';
+  const r = target.getBoundingClientRect();
+  const gap = 6;
+  const margin = 8;
+  const w = tipEl.offsetWidth;
+  const h = tipEl.offsetHeight;
+  const left = Math.max(margin, Math.min(r.left, window.innerWidth - w - margin));
+  let top = r.bottom + gap;
+  // 下に入りきらなければ、上に出す
+  if (top + h > window.innerHeight - margin && r.top - gap - h > margin) top = r.top - gap - h;
+  tipEl.style.left = `${left}px`;
+  tipEl.style.top = `${top}px`;
+}
+
+function hideTip() {
+  clearTimeout(tipTimer);
+  tipTarget = null;
+  tipEl.hidden = true;
+}
+
+function initTips() {
+  document.body.append(tipEl);
+  // マウスのときだけ出す。タッチやペンでは出さない
+  document.addEventListener('pointerover', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const t = e.target.closest('[data-tip], [title]');
+    if (t === tipTarget) return;
+    hideTip();
+    if (!t || !tipText(t)) return;
+    tipTarget = t;
+    tipTimer = setTimeout(() => { if (tipTarget === t) showTip(t); }, 450);
+  });
+  document.addEventListener('pointerout', (e) => {
+    if (tipTarget && !(e.relatedTarget && tipTarget.contains(e.relatedTarget))) hideTip();
+  });
+  document.addEventListener('pointerdown', hideTip, true);
+  document.addEventListener('scroll', hideTip, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideTip(); }, true);
+  window.addEventListener('blur', hideTip);
 }
 
 /**
@@ -1363,7 +1791,7 @@ function bindEvents() {
   $('reveal-btn').addEventListener('click', revealFile);
   $('copy-btn').addEventListener('click', () => {
     const t = currentText();
-    if (t) copyText(t.text, ui.view === 'raw' ? 'ソース' : 'SQL ');
+    if (t) copyText(t.text, ui.view === 'sql' ? 'SQL ' : 'ソース');
   });
 
   for (const b of $('list-view').querySelectorAll('button')) {
@@ -1405,6 +1833,10 @@ function bindEvents() {
     for (const i of $('b-clauses').querySelectorAll('input')) i.checked = ['where', 'join', 'having'].includes(i.value);
     updateBuilder();
   });
+  $('b-clear').addEventListener('click', () => {
+    for (const i of $('b-clauses').querySelectorAll('input')) i.checked = false;
+    updateBuilder();
+  });
   $('builder-form').addEventListener('submit', (e) => {
     const c = builderCondition();
     if (!c) {
@@ -1441,6 +1873,8 @@ async function init() {
   $('sort-label').hidden = ui.listView !== 'statements';
   bindEvents();
   initSplitter();
+  initFilesPane();
+  initTips();
 
   let s;
   try {
