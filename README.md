@@ -155,14 +155,14 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 ### 呼び出し元
 
-文の詳細に、その文を呼び出している Java のコード（ファイル、行、メソッド）を表示します。押すと、設定したエディタでその行を開きます。検索欄に `called:no` と書くと、呼び出しの見つからない文に絞り込めます。
+文の詳細に、その文を呼び出している Java のコード（ファイル、行、メソッド）を表示します。呼び出し元を押すと、「ファイルを開く」と同じ方法でそのファイルを開きます。設定でエディタのコマンドを指定していれば、その行を開きます。検索欄に `called:no` と書くと、呼び出しの見つからない文に絞り込めます。
 
 見つけるのは、次の 2 つの書き方です。
 
-- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出し（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`）
+- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出しとメソッド参照（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`、`ids.stream().map(userMapper::findById)`）
 - SqlSession のメソッドに文の id を文字列で渡す呼び出し（`session.selectList("com.example.UserMapper.findAll")`）
 
-型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。親クラスで宣言したフィールドは `userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
+型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。親クラスで宣言したフィールドは `userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
 
 ### 条件を組み立てる
 

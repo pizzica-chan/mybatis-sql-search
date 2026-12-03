@@ -68,6 +68,20 @@ public final class JavaSources {
         });
     }
 
+    /** ソースの文字列を、残さずに読む（すでに読んでいれば、その文字列を返す）。中身を少し調べるだけのときに使う。 */
+    public String textOnce(Path file) {
+        String cached = texts.get(file);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            return decode(Files.readAllBytes(file));
+        } catch (IOException e) {
+            warn.accept(relative(file) + ": 読み込めません: " + e.getMessage());
+            return "";
+        }
+    }
+
     static String decode(byte[] bytes) {
         int offset = bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB
                 && (bytes[2] & 0xFF) == 0xBF ? 3 : 0;
@@ -94,6 +108,27 @@ public final class JavaSources {
             warn.accept(relative(f) + ": Java のソースとして解析できません: " + (nl > 0 ? problem.substring(0, nl) : problem));
             return Optional.empty();
         });
+    }
+
+    /**
+     * 解析した結果を残さずにファイルを解析する（すでに解析済みなら、その結果を返す）。
+     * 呼び出し元を探すときのように、多くのファイルを一度だけ読むときに使い、構文木をメモリに溜めない。
+     * 解析できなければ警告を出して空を返す。
+     */
+    public Optional<CompilationUnit> parseOnce(Path file) {
+        Optional<CompilationUnit> cached = parsed.get(file);
+        if (cached != null) {
+            return cached;
+        }
+        ParseResult<CompilationUnit> r = parser.parse(textOnce(file));
+        if (r.isSuccessful() && r.getResult().isPresent()) {
+            return r.getResult();
+        }
+        String problem = r.getProblems().isEmpty() ? "" : r.getProblems().get(0).getVerboseMessage();
+        int nl = problem.indexOf('\n');
+        warn.accept(relative(file) + ": Java のソースとして解析できません: " + (nl > 0 ? problem.substring(0, nl) : problem));
+        parsed.put(file, Optional.empty());
+        return Optional.empty();
     }
 
     /** 単純名でクラスを探す。同じ名前のクラスが複数あるときは、パッケージ名が近いものを優先する。 */

@@ -112,4 +112,45 @@ class CallerFinderTest {
         assertEquals(List.of("a.UserMapper.unused"),
                 r.statements().stream().filter(notCalled::matches).map(SqlStatement::fullId).toList());
     }
+
+    @Test
+    void methodReferencesBeansAndSameNamedClasses() throws Exception {
+        write("a/ItemMapper.xml", HEAD + "<mapper namespace=\"a.ItemMapper\">"
+                + "<select id=\"findById\">SELECT * FROM items WHERE id = #{id}</select>"
+                + "<select id=\"count\">SELECT COUNT(*) FROM items</select>"
+                + "<select id=\"toDto\">SELECT 1 FROM items</select></mapper>");
+        write("a/ItemService.java", """
+                package a;
+
+                import java.util.List;
+
+                class ItemService {
+                    ItemMapper itemMapper;
+
+                    List<Object> all(List<Long> ids, org.springframework.context.ApplicationContext ctx) {
+                        var m = ctx.getBean(ItemMapper.class);
+                        m.count();
+                        return ids.stream().map(itemMapper::findById).toList();
+                    }
+                }
+                """);
+        // MapStruct などの、同じ単純名のほかのクラスを import していれば、mapper の呼び出しとして数えない
+        write("b/Converter.java", """
+                package b;
+
+                import org.example.dto.ItemMapper;
+
+                class Converter {
+                    ItemMapper itemMapper;
+
+                    Object convert(Object e) {
+                        return itemMapper.toDto(e);
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        assertEquals(List.of("a/ItemService.java:11 ItemService.all"), where(get(r, "a.ItemMapper.findById")));
+        assertEquals(List.of("a/ItemService.java:10 ItemService.all"), where(get(r, "a.ItemMapper.count")));
+        assertTrue(get(r, "a.ItemMapper.toDto").callers().isEmpty(), where(get(r, "a.ItemMapper.toDto")).toString());
+    }
 }

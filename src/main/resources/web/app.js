@@ -364,7 +364,7 @@ function renderTables() {
   summary.replaceChildren(`一致した文 ${r.statements} 件が使うテーブル: ${r.tableCount} 個`
     + (r.truncated ? `（多い順に ${r.rows.length} 個を表示）` : ''));
   if (r.unparsed) {
-    summary.append(el('br'), `うち ${r.unparsed} 件の文は構文解析できなかったので、テーブルを FROM などの直後の名前から推定しています。`,
+    summary.append(el('br'), `うち ${r.unparsed} 件の文は構文解析できませんでした。これらの文のテーブルは、FROM などの直後の名前から推定しています。`,
       el('button', { type: 'button', class: 'linkish', text: 'その文を見る', onclick: () => addFilter('parse', 'ng') }));
   }
   const f = $('crud-filter').value.trim().toLowerCase();
@@ -1084,7 +1084,7 @@ function tokenizeTag(text, lt, tokens) {
 
 // ---------------------------------------------------------------- 操作
 
-/** 文を呼び出している Java のコードの一覧。押すと、そのファイルの行をエディターで開く */
+/** 文を呼び出している Java のコードの一覧。押すと、そのファイルを開く（エディタを設定していれば、その行を開く） */
 function renderCallers(d) {
   if (!d.callers.length) {
     return el('div', {
@@ -1099,7 +1099,7 @@ function renderCallers(d) {
     el('ul', { class: 'caller-list' }, ...d.callers.map((c, i) => {
       const go = () => openCaller(i);
       return el('li', {
-        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、この行をエディターで開きます`,
+        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、このファイルを開きます（設定でエディタのコマンドを指定していれば、この行を開きます）`,
         onclick: go,
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
       }, el('span', { class: 'where mono', text: `${c.relativePath.split(/[\\/]/).pop()}:${c.line}` }),

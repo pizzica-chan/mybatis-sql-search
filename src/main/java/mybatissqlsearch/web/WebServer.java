@@ -314,7 +314,6 @@ final class WebServer {
                 h.put("databaseId", s.databaseId());
                 h.put("parsed", s.analysis().parsed());
                 h.put("heuristic", s.analysis().heuristic());
-                h.put("callers", s.callers().size());
                 h.put("tables", tablesJson(s.analysis()));
                 h.put("file", s.relativePath());
                 h.put("line", s.startLine());
@@ -597,7 +596,7 @@ final class WebServer {
                 continue;
             }
             statements++;
-            if (s.analysis().heuristic()) {
+            if (!s.analysis().parsed()) {
                 unparsed++;
             }
             for (Map.Entry<String, Set<SqlAnalysis.Op>> e : s.analysis().tables().entrySet()) {

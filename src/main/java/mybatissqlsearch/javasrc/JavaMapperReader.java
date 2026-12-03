@@ -72,7 +72,7 @@ public final class JavaMapperReader {
             if (count % 50 == 0 || count == javaFiles.size()) {
                 progress.accept(count);
             }
-            String text = sources.text(file);
+            String text = sources.textOnce(file);
             // MyBatis のアノテーションを使わないファイルは解析しない（大きなプロジェクトでも速く読むため）
             if (!text.contains(MYBATIS_ANNOTATIONS) || !(text.contains("@Select") || text.contains("@Insert")
                     || text.contains("@Update") || text.contains("@Delete"))) {

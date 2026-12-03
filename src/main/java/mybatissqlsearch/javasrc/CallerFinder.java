@@ -17,9 +17,11 @@ import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.MethodReferenceExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
+import com.github.javaparser.ast.expr.TypeExpr;
 import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithParameters;
 import com.github.javaparser.ast.stmt.CatchClause;
@@ -45,8 +47,8 @@ import mybatissqlsearch.model.Caller;
  * 文を呼び出している Java のコードを探す。型を厳密には解決せず、宣言の型の名前と import から推定する。
  * 見つけるのは次の 2 つの書き方。
  * <ul>
- *   <li>mapper インターフェースの型の変数・フィールド・引数からのメソッド呼び出し
- *       （userMapper.findById(id)、session.getMapper(UserMapper.class).findById(id)）</li>
+ *   <li>mapper インターフェースの型の変数・フィールド・引数からのメソッド呼び出しとメソッド参照
+ *       （userMapper.findById(id)、session.getMapper(UserMapper.class).findById(id)、userMapper::findById）</li>
  *   <li>SqlSession のメソッドに文の id を文字列で渡す呼び出し（session.selectList("com.example.UserMapper.findAll")）</li>
  * </ul>
  */
@@ -65,6 +67,8 @@ public final class CallerFinder {
 
     /** 型の名前が分からない宣言を表す（同じ名前の外側の宣言を探さないようにする） */
     private static final String UNKNOWN = "";
+    /** var で宣言し、初期値から型が分からない変数。userMapper のような名前から型を推定する */
+    private static final String VAR_UNKNOWN = "?var";
 
     private final Map<Node, Map<String, String>> declarations = new IdentityHashMap<>();
 
@@ -98,14 +102,14 @@ public final class CallerFinder {
             if (count % 50 == 0 || count == javaFiles.size()) {
                 progress.accept(count);
             }
-            String text = sources.text(file);
+            String text = sources.textOnce(file);
             // mapper の名前が出てこないファイルは解析しない（namespace を文字列で書いた呼び出しも、名前を含む）
             if (!mapperNames.matcher(text).find()) {
                 continue;
             }
             Optional<CompilationUnit> unit;
             try {
-                unit = sources.parse(file);
+                unit = sources.parseOnce(file);
             } catch (RuntimeException | StackOverflowError e) {
                 continue;
             }
@@ -121,6 +125,16 @@ public final class CallerFinder {
                     }
                 } catch (RuntimeException e) {
                     // 1 つの呼び出しで失敗しても、ほかの呼び出しは調べる
+                }
+            }
+            // メソッド参照（ids.stream().map(userMapper::findById) や UserMapper::findById）
+            for (MethodReferenceExpr ref : unit.get().findAll(MethodReferenceExpr.class)) {
+                try {
+                    for (String fullId : mapperTargets(unit.get(), ref.getScope(), ref.getIdentifier(), ref)) {
+                        addCaller(out, fullId, file, lines, ref);
+                    }
+                } catch (RuntimeException e) {
+                    // 1 つの参照で失敗しても、ほかの参照は調べる
                 }
             }
         }
@@ -139,13 +153,19 @@ public final class CallerFinder {
                 result.add(id);
             }
         }
-        if (call.getScope().isEmpty()) {
-            return result;
+        if (call.getScope().isPresent()) {
+            result.addAll(mapperTargets(unit, call.getScope().get(), method, call));
         }
-        String type = typeOf(call.getScope().get(), call);
+        return result;
+    }
+
+    /** scope の式の型が mapper なら、method の名前の文（namespace.id）。 */
+    private Set<String> mapperTargets(CompilationUnit unit, Expression scope, String method, Node at) {
+        String type = typeOf(scope, at);
         if (type == null || type.isEmpty()) {
-            return result;
+            return Set.of();
         }
+        Set<String> result = new LinkedHashSet<>();
         for (String ns : namespaces(unit, type)) {
             if (idsByNamespace.getOrDefault(ns, Set.of()).contains(method)) {
                 result.add(ns + "." + method);
@@ -159,9 +179,24 @@ public final class CallerFinder {
         if (scope instanceof EnclosedExpr e) {
             return typeOf(e.getInner(), at);
         }
+        if (scope instanceof TypeExpr t) {
+            // itemMapper::findById の itemMapper も、構文の上では型の名前として読まれるので、まず変数として探す
+            if (t.getType() instanceof ClassOrInterfaceType c && c.getScope().isEmpty()) {
+                String name = c.getNameAsString();
+                String declared = declaredType(at, name, false);
+                if (declared != null && !declared.equals(VAR_UNKNOWN)) {
+                    return declared;
+                }
+                if (declared == null && namespacesBySimple.containsKey(name)) {
+                    return name;
+                }
+                return guessFromName(name);
+            }
+            return typeName(t.getType());
+        }
         if (scope instanceof NameExpr n) {
             String declared = declaredType(at, n.getNameAsString(), false);
-            if (declared != null) {
+            if (declared != null && !declared.equals(VAR_UNKNOWN)) {
                 return declared;
             }
             // 親クラスで宣言したフィールドは見えないので、userMapper のような名前から型を推定する
@@ -169,16 +204,20 @@ public final class CallerFinder {
         }
         if (scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr) {
             String declared = declaredType(at, f.getNameAsString(), true);
-            return declared != null ? declared : guessFromName(f.getNameAsString());
+            return declared != null && !declared.equals(VAR_UNKNOWN) ? declared : guessFromName(f.getNameAsString());
         }
         return typeOfValue(scope);
     }
 
-    /** 値の式から分かる型。getMapper(UserMapper.class) と (UserMapper) x。 */
+    /** 値の式から分かる型。getMapper(UserMapper.class)、Spring の getBean(UserMapper.class)、(UserMapper) x。 */
     private static String typeOfValue(Expression e) {
-        if (e instanceof MethodCallExpr m && m.getNameAsString().equals("getMapper") && !m.getArguments().isEmpty()
-                && m.getArgument(0) instanceof ClassExpr c) {
-            return typeName(c.getType());
+        if (e instanceof MethodCallExpr m
+                && (m.getNameAsString().equals("getMapper") || m.getNameAsString().equals("getBean"))) {
+            for (int i = m.getArguments().size() - 1; i >= 0; i--) {
+                if (m.getArgument(i) instanceof ClassExpr c) {
+                    return typeName(c.getType());
+                }
+            }
         }
         if (e instanceof CastExpr c) {
             return typeName(c.getType());
@@ -270,7 +309,7 @@ public final class CallerFinder {
     private static String variableType(VariableDeclarator v) {
         if (v.getType().isVarType()) {
             String t = v.getInitializer().map(CallerFinder::typeOfValue).orElse(null);
-            return t == null ? UNKNOWN : t;
+            return t == null ? VAR_UNKNOWN : t;
         }
         return typeName(v.getType());
     }
@@ -281,29 +320,41 @@ public final class CallerFinder {
             return idsByNamespace.containsKey(type) ? Set.of(type) : Set.of();
         }
         Set<String> candidates = namespacesBySimple.getOrDefault(type, Set.of());
-        if (candidates.size() <= 1) {
+        if (candidates.isEmpty()) {
             return candidates;
         }
         Set<String> chosen = new LinkedHashSet<>();
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+        // 同じ単純名のほかのクラス（MapStruct の UserMapper など）を import していれば、mapper ではない
+        boolean importsOther = false;
         for (ImportDeclaration imp : unit.getImports()) {
             if (imp.isStatic()) {
                 continue;
             }
-            String name = imp.isAsterisk() ? imp.getNameAsString() + "." + type : imp.getNameAsString();
-            if (candidates.contains(name) && (imp.isAsterisk() || name.endsWith("." + type))) {
-                chosen.add(name);
+            if (imp.isAsterisk()) {
+                String name = imp.getNameAsString() + "." + type;
+                if (candidates.contains(name)) {
+                    chosen.add(name);
+                }
+            } else if (imp.getNameAsString().endsWith("." + type)) {
+                if (candidates.contains(imp.getNameAsString())) {
+                    chosen.add(imp.getNameAsString());
+                } else {
+                    importsOther = true;
+                }
             }
         }
-        String samePackage = pkg.isEmpty() ? type : pkg + "." + type;
-        if (chosen.isEmpty() && candidates.contains(samePackage)) {
-            chosen.add(samePackage);
+        if (!chosen.isEmpty()) {
+            return chosen;
         }
-        return chosen.isEmpty() ? candidates : chosen;
+        if (importsOther) {
+            return Set.of();
+        }
+        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+        String samePackage = pkg.isEmpty() ? type : pkg + "." + type;
+        return candidates.contains(samePackage) ? Set.of(samePackage) : candidates;
     }
 
-    private void addCaller(Map<String, List<Caller>> out, String fullId, Path file, String[] lines,
-                           MethodCallExpr call) {
+    private void addCaller(Map<String, List<Caller>> out, String fullId, Path file, String[] lines, Node call) {
         int line = call.getBegin().map(p -> p.line).orElse(0);
         List<Caller> list = out.computeIfAbsent(fullId, k -> new ArrayList<>());
         for (Caller c : list) {
