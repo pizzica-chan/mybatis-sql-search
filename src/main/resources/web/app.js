@@ -331,6 +331,7 @@ function setListView(view) {
   $('crud').hidden = view !== 'tables' || !ui.generation;
   $('colview').hidden = view !== 'columns' || !ui.generation;
   $('sort-label').hidden = !statements;
+  $('export-btn').title = EXPORT_TITLE[view];
   if (!statements) {
     $('results').hidden = true;
     $('results-empty').hidden = true;
@@ -596,7 +597,7 @@ function renderResults(r) {
   }
 }
 
-const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', 'col', 'column', 'source', 'db', 'parse',
+const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', 'col', 'column', 'source', 'db', 'parse', 'called',
   'where', 'join', 'cond', 'group', 'groupby', 'having', 'order', 'orderby', 'set', 'value', 'selcol']);
 
 /**
@@ -665,7 +666,7 @@ function resultTags(h) {
   const row = el('div', { class: 'r3' });
   if (h.source !== 'XML') row.append(el('span', { class: 'tag src-' + h.source, text: h.sourceLabel }));
   if (h.databaseId) row.append(el('span', { class: 'tag db', text: h.databaseId, title: 'databaseId' }));
-  if (!h.parsed) {
+  if (h.heuristic) {
     row.append(el('span', { class: 'tag guess', text: '推定', title: '構文解析できなかったので、テーブルを FROM などの直後の名前から推定しています' }));
   }
   for (const t of h.tables) row.append(tableChip(t, false));
@@ -774,9 +775,11 @@ function renderAnalysis(d) {
   } else if (a.parsed) {
     status = el('div', { class: 'parse warn' },
       `構文解析: ${a.variants} 通りの SQL のうち ${a.failed} 通りは解析できませんでした（${a.error}）`);
-  } else {
+  } else if (a.heuristic) {
     status = el('div', { class: 'parse ng' },
       `構文解析できませんでした（${a.error}）。テーブルは FROM などの直後の名前から推定しています。`);
+  } else {
+    status = el('div', { class: 'parse ng' }, a.error);
   }
   const tables = el('div', { class: 'tchips' }, el('span', { class: 'label', text: 'テーブル' }));
   if (a.tables.length) a.tables.forEach((t) => tables.append(tableChip(t, true)));
@@ -796,6 +799,7 @@ function renderAnalysis(d) {
         }, c.name, el('span', { class: 'clauses', text: where }));
       }))));
   }
+  parts.push(renderCallers(d));
   if (d.notes.length) {
     parts.push(el('ul', { class: 'notes' }, ...d.notes.map((n) => el('li', { text: n }))));
   }
@@ -1080,6 +1084,40 @@ function tokenizeTag(text, lt, tokens) {
 
 // ---------------------------------------------------------------- 操作
 
+/** 文を呼び出している Java のコードの一覧。押すと、そのファイルの行をエディターで開く */
+function renderCallers(d) {
+  if (!d.callers.length) {
+    return el('div', {
+      class: 'muted callers-none',
+      text: '呼び出し元: Java のコードには見つかりません',
+      title: 'mapper の型の変数からの呼び出しと、SqlSession に文の id を文字列で渡す呼び出しを探しています。'
+        + 'リフレクションや、id を組み立てて渡す呼び出しは見つけられません',
+    });
+  }
+  return el('details', { class: 'cols callers', open: '' },
+    el('summary', { text: `呼び出し元（${d.callers.length}）` }),
+    el('ul', { class: 'caller-list' }, ...d.callers.map((c, i) => {
+      const go = () => openCaller(i);
+      return el('li', {
+        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、この行をエディターで開きます`,
+        onclick: go,
+        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
+      }, el('span', { class: 'where mono', text: `${c.relativePath.split(/[\\/]/).pop()}:${c.line}` }),
+      el('span', { class: 'method', text: c.method }),
+      el('code', { class: 'call', text: c.code }));
+    })));
+}
+
+async function openCaller(i) {
+  if (ui.selectedIdx === null) return;
+  try {
+    await api('open', { idx: ui.selectedIdx, gen: ui.generation, caller: i }, 'POST');
+    toast('ファイルを開きました');
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function openFile() {
   if (ui.selectedIdx === null) return;
   try {
@@ -1099,15 +1137,36 @@ async function revealFile() {
   }
 }
 
+const EXPORT_TITLE = {
+  statements: '検索に一致した文を CSV ファイルに出力します',
+  tables: '表示しているテーブル（CRUD）の表を、絞り込みと並び順のまま CSV ファイルに出力します',
+  columns: '表示している列の使われ方の表を、絞り込みと並び順のまま CSV ファイルに出力します',
+};
+
+/** 表示している一覧（文、テーブルの CRUD 表、列の使われ方の表）に合わせて、CSV に出力する条件を作る */
+function exportParams() {
+  const p = { ...searchParams(), kind: ui.listView };
+  if (ui.listView === 'tables') {
+    Object.assign(p, { filter: $('crud-filter').value.trim(), rowSort: ui.crudSort.key, desc: ui.crudSort.desc ? 1 : 0 });
+  } else if (ui.listView === 'columns') {
+    Object.assign(p, {
+      table: $('colview-table').value.trim(), filter: $('colview-filter').value.trim(),
+      rowSort: ui.colSort.key, desc: ui.colSort.desc ? 1 : 0,
+    });
+  }
+  return p;
+}
+
 async function exportCsv() {
   if (!ui.generation) {
     toast('フォルダを読み込んでから出力してください。', true);
     return;
   }
   try {
-    const text = await api('export', searchParams());
+    const text = await api('export', exportParams());
     const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
-    const a = el('a', { href: URL.createObjectURL(blob), download: `mybatis-sql-search-${timestamp()}.csv` });
+    const suffix = { statements: '', tables: '-crud', columns: '-columns' }[ui.listView] || '';
+    const a = el('a', { href: URL.createObjectURL(blob), download: `mybatis-sql-search${suffix}-${timestamp()}.csv` });
     document.body.append(a);
     a.click();
     a.remove();

@@ -113,6 +113,30 @@ class WebServerTest {
     }
 
     @Test
+    void exportCrudAndColumnTables() throws Exception {
+        String crud = get("/api/export?kind=tables&q=" + enc("table:users") + "&filter=user&rowSort=name&desc=0",
+                token).body();
+        assertTrue(crud.startsWith("\uFEFF\"テーブル\",\"C（作る）\""), crud);
+        assertTrue(crud.contains("\"users\",\"1\",\"2\",\"1\",\"1\",\"5\""), crud);
+        for (String line : crud.split("\r\n")) {
+            assertTrue(line.isEmpty() || line.contains("テーブル") || line.toLowerCase().contains("user"), line);
+        }
+        String cols = get("/api/export?kind=columns&q=&table=departments", token).body();
+        assertTrue(cols.contains("\"departments.id\",\"0\",\"1\",\"0\""), cols);
+    }
+
+    @Test
+    void csvValuesThatExcelTreatsAsFormulasAreEscaped() {
+        assertEquals("'=1+1", WebServer.csvSafe("=1+1"));
+        assertEquals("'-- comment", WebServer.csvSafe("-- comment"));
+        assertEquals("'@SUM(A1)", WebServer.csvSafe("@SUM(A1)"));
+        assertEquals("SELECT 1", WebServer.csvSafe("SELECT 1"));
+        StringBuilder sb = new StringBuilder();
+        WebServer.csvRow(sb, List.of("+x", "a\"b"));
+        assertEquals("\"'+x\",\"a\"\"b\"\r\n", sb.toString());
+    }
+
+    @Test
     void crudTableCountsStatementsPerTable() throws Exception {
         String body = get("/api/tables?q=" + enc("table:users"), token).body();
         // users を使う文: findByIds(R), updateUser(U), insertUser(C), deleteOld(D), countAll(R)

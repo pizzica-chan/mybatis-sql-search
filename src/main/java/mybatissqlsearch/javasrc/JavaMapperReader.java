@@ -182,7 +182,7 @@ public final class JavaMapperReader {
                     notes.add("<script> の中の <include> は MyBatis では使えず、実行するとエラーになります。"
                             + "ここでは参照先の sql 要素を展開して表示しています。");
                 }
-                return resolver.resolve(namespace, node, location, databaseId);
+                return resolver.resolve(namespace, node, location, databaseId, true);
             } catch (Exception e) {
                 warn.accept(location + ": <script> を XML として解析できません: " + e.getMessage());
                 notes.add("<script> を XML として解析できなかったので、書いたままの文字列を表示しています。");

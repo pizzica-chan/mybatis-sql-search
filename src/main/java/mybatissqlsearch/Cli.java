@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 import mybatissqlsearch.core.MapperScanner;
+import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlStatement;
 import mybatissqlsearch.search.SearchQuery;
@@ -38,6 +39,7 @@ final class Cli {
             "  source:xml / annotation / provider / java   文を書いた場所",
             "  db:名前       databaseId（db:none は databaseId の無い文）",
             "  parse:ok / parse:ng   SQL を構文解析できた文 / できなかった文",
+            "  called:yes / called:no   Java のコードから呼び出している文 / 呼び出しが見つからない文",
             "  名前の中の * と ? はワイルドカードで、| は「または」の区切りです。");
 
     private static final Set<String> ALL_TYPES = Set.of("SELECT", "INSERT", "UPDATE", "DELETE");
@@ -138,8 +140,12 @@ final class Cli {
                     + "  (" + s.source().label() + " " + s.relativePath() + ":" + s.startLine() + ")");
             String tables = s.tables().isEmpty() ? "（なし）" : s.tables();
             System.out.println("   テーブル: " + tables
-                    + (s.analysis().parsed() ? "" : "  ※構文解析できないので推定: " + s.analysis().error()));
+                    + (s.analysis().parsed() ? "" : s.analysis().heuristic()
+                            ? "  ※構文解析できないので推定: " + s.analysis().error() : "  ※" + s.analysis().error()));
             if (!listOnly) {
+                for (Caller c : s.callers()) {
+                    System.out.println("   呼び出し元: " + c.relativePath() + ":" + c.line() + "  " + c.method());
+                }
                 for (String note : s.notes()) {
                     System.out.println("   注意: " + note);
                 }

@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.regex.PatternSyntaxException;
+import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
 import mybatissqlsearch.model.SqlStatement;
@@ -140,8 +141,8 @@ final class WebServer {
             switch (path) {
                 case "/api/state" -> sendJson(ex, 200, stateJson());
                 case "/api/search" -> sendJson(ex, 200, search(params));
-                case "/api/tables" -> sendJson(ex, 200, tables(params));
-                case "/api/columns" -> sendJson(ex, 200, columns(params));
+                case "/api/tables" -> sendJson(ex, 200, tables(params, MAX_TABLE_ROWS));
+                case "/api/columns" -> sendJson(ex, 200, columns(params, MAX_TABLE_ROWS));
                 case "/api/schema" -> sendJson(ex, 200, schema());
                 case "/api/statement" -> statement(ex, params);
                 case "/api/warnings" -> warnings(ex);
@@ -312,6 +313,8 @@ final class WebServer {
                 h.put("sourceLabel", s.source().label());
                 h.put("databaseId", s.databaseId());
                 h.put("parsed", s.analysis().parsed());
+                h.put("heuristic", s.analysis().heuristic());
+                h.put("callers", s.callers().size());
                 h.put("tables", tablesJson(s.analysis()));
                 h.put("file", s.relativePath());
                 h.put("line", s.startLine());
@@ -402,6 +405,16 @@ final class WebServer {
         m.put("sourceLabel", s.source().label());
         m.put("databaseId", s.databaseId());
         m.put("notes", s.notes());
+        List<Map<String, Object>> callers = new ArrayList<>();
+        for (Caller c : s.callers()) {
+            Map<String, Object> cm = new LinkedHashMap<>();
+            cm.put("relativePath", c.relativePath());
+            cm.put("line", c.line());
+            cm.put("method", c.method());
+            cm.put("code", c.code());
+            callers.add(cm);
+        }
+        m.put("callers", callers);
         SqlAnalysis a = s.analysis();
         Map<String, Object> analysis = new LinkedHashMap<>();
         analysis.put("parsed", a.parsed());
@@ -431,7 +444,7 @@ final class WebServer {
      * 種類の絞り込みは使わず、検索語と絞り込みの条件だけで数える。
      * table を渡すと、そのテーブルの列だけにする（schema.table の table の部分だけでも一致させる）。
      */
-    private Map<String, Object> columns(Map<String, String> params) {
+    private Map<String, Object> columns(Map<String, String> params, int limit) {
         Map<String, Object> m = new LinkedHashMap<>();
         AppState.Snapshot snap = state.snapshot();
         if (snap == null) {
@@ -481,7 +494,7 @@ final class WebServer {
                     int ty = y.getValue()[clauses.length];
                     return tx != ty ? Integer.compare(ty, tx) : x.getKey().compareTo(y.getKey());
                 })
-                .limit(MAX_TABLE_ROWS)
+                .limit(limit)
                 .forEach(e -> {
                     Map<String, Object> row = new LinkedHashMap<>();
                     int[] c = e.getValue();
@@ -559,7 +572,7 @@ final class WebServer {
      * 検索に一致した文が、テーブルごとに、どの操作（C / R / U / D）を何件しているかの表。
      * 種類の絞り込みは使わず、検索語と絞り込みの条件だけで数える。
      */
-    private Map<String, Object> tables(Map<String, String> params) {
+    private Map<String, Object> tables(Map<String, String> params, int limit) {
         Map<String, Object> m = new LinkedHashMap<>();
         AppState.Snapshot snap = state.snapshot();
         if (snap == null) {
@@ -584,7 +597,7 @@ final class WebServer {
                 continue;
             }
             statements++;
-            if (!s.analysis().parsed()) {
+            if (s.analysis().heuristic()) {
                 unparsed++;
             }
             for (Map.Entry<String, Set<SqlAnalysis.Op>> e : s.analysis().tables().entrySet()) {
@@ -601,7 +614,7 @@ final class WebServer {
         counts.entrySet().stream()
                 .sorted((x, y) -> y.getValue()[4] != x.getValue()[4]
                         ? Integer.compare(y.getValue()[4], x.getValue()[4]) : x.getKey().compareTo(y.getKey()))
-                .limit(MAX_TABLE_ROWS)
+                .limit(limit)
                 .forEach(e -> {
                     Map<String, Object> row = new LinkedHashMap<>();
                     int[] c = e.getValue();
@@ -656,17 +669,29 @@ final class WebServer {
         if (s == null) {
             return;
         }
+        // caller を渡すと、文の代わりに、その番号の呼び出し元のファイルと行を開く
+        Path file = s.file();
+        int line = s.startLine();
+        int caller = (int) parseLong(params.get("caller"), -1);
+        if (params.containsKey("caller")) {
+            if (caller < 0 || caller >= s.callers().size()) {
+                sendJson(ex, 404, Map.of("error", "呼び出し元が見つかりません。"));
+                return;
+            }
+            file = s.callers().get(caller).file();
+            line = s.callers().get(caller).line();
+        }
         String template = settings.editorCommand();
         try {
             if (template.isBlank()) {
-                Desktop.getDesktop().open(s.file().toFile());
+                Desktop.getDesktop().open(file.toFile());
             } else {
-                List<String> command = EditorCommand.build(template, s.file().toString(), s.startLine());
+                List<String> command = EditorCommand.build(template, file.toString(), line);
                 new ProcessBuilder(command).start();
             }
             sendJson(ex, 200, Map.of("ok", true));
         } catch (Exception e) {
-            Log.error("ファイルを開けませんでした: " + s.file(), e);
+            Log.error("ファイルを開けませんでした: " + file, e);
             String hint = template.isBlank()
                     ? "拡張子（.xml や .java）に関連付けたアプリが無い可能性があります。設定でエディタのコマンドを指定してください。"
                     : "設定したエディタのコマンドを確かめてください。";
@@ -707,7 +732,13 @@ final class WebServer {
             sendJson(ex, 400, Map.of("error", "正規表現が正しくありません: " + e.getDescription()));
             return;
         }
-        StringBuilder sb = new StringBuilder("﻿");
+        String kind = params.getOrDefault("kind", "statements");
+        if (kind.equals("tables") || kind.equals("columns")) {
+            sendText(ex, 200, "text/csv; charset=utf-8", kind.equals("tables")
+                    ? tablesCsv(params) : columnsCsv(params));
+            return;
+        }
+        StringBuilder sb = new StringBuilder("\uFEFF");
         csvRow(sb, List.of("種類", "namespace", "id", "databaseId", "書いた場所", "テーブル（操作）", "列（句）",
                 "構文解析", "ファイル", "行", "SQL"));
         List<SqlStatement> list = snap.result().statements();
@@ -722,7 +753,7 @@ final class WebServer {
             SqlStatement s = list.get(i);
             SqlAnalysis a = s.analysis();
             String parse = a.parsed() ? (a.failed() > 0 ? "一部の分岐で失敗: " + a.error() : "OK")
-                    : "失敗（テーブルは推定）: " + a.error();
+                    : a.heuristic() ? "失敗（テーブルは推定）: " + a.error() : a.error();
             csvRow(sb, List.of(s.type(), s.namespace(), s.id(), s.databaseId(), s.source().label(), s.tables(),
                     a.columnsLabel(), parse, s.relativePath(),
                     Integer.toString(s.startLine()), s.plainSql()));
@@ -730,15 +761,79 @@ final class WebServer {
         sendText(ex, 200, "text/csv; charset=utf-8", sb.toString());
     }
 
+    /** CRUD 表の CSV。画面と同じく、名前の絞り込み（filter）と並べ替え（rowSort、desc）を使い、行数の上限は設けない。 */
+    private String tablesCsv(Map<String, String> params) {
+        StringBuilder sb = new StringBuilder("\uFEFF");
+        csvRow(sb, List.of("テーブル", "C（作る）", "R（読む）", "U（更新する）", "D（削除する）", "文"));
+        for (Map<String, Object> row : tableRows(tables(params, Integer.MAX_VALUE), params)) {
+            csvRow(sb, List.of(String.valueOf(row.get("name")), String.valueOf(row.get("c")),
+                    String.valueOf(row.get("r")), String.valueOf(row.get("u")), String.valueOf(row.get("d")),
+                    String.valueOf(row.get("total"))));
+        }
+        return sb.toString();
+    }
+
+    /** 列の使われ方の表の CSV。テーブル（table）、名前の絞り込み、並べ替えは画面と同じ。 */
+    private String columnsCsv(Map<String, String> params) {
+        StringBuilder sb = new StringBuilder("\uFEFF");
+        csvRow(sb, List.of("列", "SELECT", "JOIN", "WHERE", "GROUP BY", "HAVING", "ORDER BY",
+                "SET（書き込む列）", "値（書き込む式）", "ほかの句", "文"));
+        for (Map<String, Object> row : tableRows(columns(params, Integer.MAX_VALUE), params)) {
+            List<String> cells = new ArrayList<>();
+            cells.add(String.valueOf(row.get("name")));
+            for (String k : List.of("select", "join", "where", "group", "having", "order", "set", "value", "other",
+                    "total")) {
+                cells.add(String.valueOf(row.get(k)));
+            }
+            csvRow(sb, cells);
+        }
+        return sb.toString();
+    }
+
+    /** 表の行に、画面と同じ名前の絞り込み（含むかどうか、大文字と小文字は区別しない）と並べ替えを当てる。 */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> tableRows(Map<String, Object> table, Map<String, String> params) {
+        if (table.containsKey("error")) {
+            throw new IllegalArgumentException(String.valueOf(table.get("error")));
+        }
+        String filter = params.getOrDefault("filter", "").trim().toLowerCase(Locale.ROOT);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Map<String, Object> row : (List<Map<String, Object>>) table.getOrDefault("rows", List.of())) {
+            if (filter.isEmpty() || String.valueOf(row.get("name")).toLowerCase(Locale.ROOT).contains(filter)) {
+                rows.add(row);
+            }
+        }
+        String key = params.getOrDefault("rowSort", "total");
+        boolean desc = !"0".equals(params.getOrDefault("desc", "1"));
+        Comparator<Map<String, Object>> byName = (a, b) ->
+                compareNatural(String.valueOf(a.get("name")), String.valueOf(b.get("name")));
+        Comparator<Map<String, Object>> order = key.equals("name") || !rows.isEmpty() && !(rows.get(0).get(key)
+                instanceof Integer) ? byName : Comparator.comparingInt(r -> (Integer) r.get(key));
+        rows.sort((desc ? order.reversed() : order).thenComparing(byName));
+        return rows;
+    }
+
     static void csvRow(StringBuilder sb, List<String> cells) {
         for (int i = 0; i < cells.size(); i++) {
             if (i > 0) {
                 sb.append(',');
             }
-            String c = cells.get(i).replace("\r\n", "\n").replace("\n", "\r\n");
+            String c = csvSafe(cells.get(i)).replace("\r\n", "\n").replace("\n", "\r\n");
             sb.append('"').append(c.replace("\"", "\"\"")).append('"');
         }
         sb.append("\r\n");
+    }
+
+    /**
+     * Excel が数式として扱う文字（= + - @、タブ、CR）で始まる値の先頭に ' を付ける（CSV インジェクションの対策）。
+     * 引用符で囲んでも Excel は数式として扱うので、囲むだけでは防げない。
+     */
+    static String csvSafe(String value) {
+        if (value.isEmpty()) {
+            return value;
+        }
+        char c = value.charAt(0);
+        return c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r' ? "'" + value : value;
     }
 
     private void shutdown(HttpExchange ex) throws IOException {

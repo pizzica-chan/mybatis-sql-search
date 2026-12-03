@@ -11,7 +11,8 @@
 - 列ごとに、その列を WHERE・JOIN・SELECT などのどこで使う文が何件あるかを表にする
 - `update:users` や `cond:users.email` のような条件で、構文解析の結果から文を絞り込む。条件は画面で選んで作ることもできる
 - 元の XML や Java の記述を、ファイルの行番号付きで表示する
-- 検索結果を CSV に出力する（Excel で開ける UTF-8）
+- 文を呼び出している Java のコードを探し、呼び出しの見つからない文を絞り込む
+- 検索結果、CRUD 表、列の使われ方の表を CSV に出力する（Excel で開ける UTF-8）
 
 ## 対応する MyBatis の書き方
 
@@ -20,7 +21,7 @@
 | 書き方 | 扱い |
 |---|---|
 | `<include>` | 参照先の `<sql>` に置き換える。別の mapper の `<sql>`、入れ子の include、`<property>` による `${...}` の置き換えにも対応する。入れ子の include の refid も MyBatis と同じく文のある mapper の namespace で探す。参照元の `<sql>` の namespace でしか見つからないときは、SQL を表示したうえで警告する（MyBatis では実行するとエラーになる） |
-| `<if>`、`<choose>` / `<when>` / `<otherwise>` | すべての分岐を残す |
+| `<if>`、`<choose>` / `<when>` / `<otherwise>` | すべての分岐を残す。`<choose>` の外に書いた `<when>` と `<otherwise>` は mapper XML では警告する（MyBatis は mapper XML を DTD で検証するので、実行するとエラーになる）。`<script>` の中では MyBatis と同じく、`<when>` を `<if>` と同じに扱う |
 | `<where>`、`<set>`、`<trim>` | `<where>` は先頭の `AND` / `OR` を、`<set>` は先頭と末尾の `,` を、`<trim>` は `prefixOverrides` と `suffixOverrides` に書いたものを、MyBatis と同じ規則で取り除く |
 | `<foreach>` | 中身を 1 回分だけ展開し、`open` と `close` を付ける |
 | `<bind>`、`<selectKey>` | 条件のコメントとして表示する |
@@ -120,6 +121,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 | `source:xml`、`source:annotation`、`source:provider`、`source:java` | mapper XML の文、アノテーションの文、Provider の文、Java に書いたすべての文 |
 | `db:mysql`、`db:none` | databaseId が `mysql` の文、databaseId の無い文 |
 | `parse:ng` | 構文解析できなかった文 |
+| `called:no`、`called:yes` | Java のコードに呼び出し元が見つからない文、見つかった文 |
 
 ### 検索欄の下の項目
 
@@ -144,6 +146,23 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 - 見出しの GROUP は GROUP BY、ORDER は ORDER BY のこと
 
 たとえば、検索欄を空にしてテーブルの欄に `users` を入れると、`users` のどの列が、いくつの文の WHERE や JOIN に出てくるかが分かります。
+
+### CSV に出力
+
+「CSV に出力」は表示している一覧に合わせて出力します。文の一覧では検索に一致した文を、一覧の並び順で出力します。CRUD 表と列の使われ方の表では、表の上の欄での絞り込みと、見出しで選んだ並び順のまま、表の行をすべて出力します。
+
+`=`、`+`、`-`、`@` で始まる値は Excel で開いたときに数式として扱われないように、先頭に `'` を付けます。
+
+### 呼び出し元
+
+文の詳細に、その文を呼び出している Java のコード（ファイル、行、メソッド）を表示します。押すと、設定したエディタでその行を開きます。検索欄に `called:no` と書くと、呼び出しの見つからない文に絞り込めます。
+
+見つけるのは、次の 2 つの書き方です。
+
+- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出し（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`）
+- SqlSession のメソッドに文の id を文字列で渡す呼び出し（`session.selectList("com.example.UserMapper.findAll")`）
+
+型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。親クラスで宣言したフィールドは `userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
 
 ### 条件を組み立てる
 
@@ -189,7 +208,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 ### 警告
 
-読み込めなかったファイル、参照先が見つからない include、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
+読み込めなかったファイル、参照先が見つからない include、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE の無い mapper XML など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
 
 ## コマンドラインで使う
 
@@ -205,7 +224,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 - `<foreach>` は 1 回分だけ展開する
 - `#{...}` と、値の分からない `${...}` は、そのまま残す。構文解析では `${...}` をテーブル名や列名の位置の値として扱う
 - Provider の SQL はソースから推定したもの。実行時の条件で句が変わる SQL や、ほかのクラスのメソッドで組み立てる SQL は、実際と違うことがある
-- テーブルと列は、構文解析の結果から取り出す。構文解析できない SQL は FROM / JOIN / INTO / UPDATE の直後の名前からテーブルを推定し、一覧に「推定」と表示する。列と句は取り出さない
+- テーブルと列は、構文解析の結果から取り出す。構文解析できない SQL は FROM / JOIN / INTO / UPDATE の直後の名前からテーブルを推定し、一覧に「推定」と表示する。列と句は取り出さない。SQL が空の文には「推定」を表示しない
 - テーブルを付けずに書いた列は、その列を書いた SELECT（副問い合わせ）の FROM と JOIN に書いたものがテーブル 1 つだけのとき、そのテーブルの列とする。2 つ以上書いたときは「?.列」になり、`where:users.email` のようにテーブルを付けた条件には一致しない（`where:email` なら一致する）
 - 副問い合わせの中の列は副問い合わせの中の句と、副問い合わせを書いた外側の句の両方に数える。`WHERE id IN (SELECT user_id FROM orders)` の `orders.user_id` は SELECT と WHERE になる
 - application.yml、Kotlin のソース、jar の中の mapper は読まない
@@ -232,7 +251,7 @@ Maven と JDK 17 以降が必要です。`build.bat` は `start.bat` と同じ�
 
 `target\dist` に、実行可能 jar（`mybatis-sql-search.jar`）と `start.bat`、`cli.bat` ができます。配布するときは `target\dist` フォルダをまとめてコピーします。
 
-テストだけを実行するときは `mvn test` を実行します。
+テストだけを実行するときは `mvn test` を実行します。テストでは、同じ mapper を実際の MyBatis（テストのときだけ使う依存）でも組み立てて、展開した SQL を比べます。
 
 ## ソースの構成
 
@@ -240,7 +259,7 @@ Maven と JDK 17 以降が必要です。`build.bat` は `start.bat` と同じ�
 |---|---|
 | `mybatissqlsearch.xml` | XML を行番号付きで読む |
 | `mybatissqlsearch.core` | ファイルを探し、mapper XML の文を SQL に展開する |
-| `mybatissqlsearch.javasrc` | Java のソースから、アノテーションと Provider の文を読む |
+| `mybatissqlsearch.javasrc` | Java のソースから、アノテーションと Provider の文を読む。文の呼び出し元を探す |
 | `mybatissqlsearch.sql` | 展開した SQL を構文解析して、テーブルと列、列を書いた句を取り出す |
 | `mybatissqlsearch.search` | 検索と絞り込みの条件、一致した範囲の計算 |
 | `mybatissqlsearch.web` | HTTP サーバー、起動と終了、タスクトレイ |

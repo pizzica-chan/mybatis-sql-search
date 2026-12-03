@@ -63,16 +63,24 @@ public final class SqlResolver {
     }
 
     public Resolved resolve(String namespace, XNode statement, String location, String databaseId) {
-        String annotated = new Renderer(namespace, location, databaseId, true, -1, true)
+        return resolve(namespace, statement, location, databaseId, false);
+    }
+
+    /**
+     * @param script アノテーションの &lt;script&gt; なら true。MyBatis は &lt;script&gt; を DTD で検証しないので、
+     *               choose の外の when と otherwise を受け付ける（mapper XML では DTD の検証で読み込みエラーになる）
+     */
+    public Resolved resolve(String namespace, XNode statement, String location, String databaseId, boolean script) {
+        String annotated = new Renderer(namespace, location, databaseId, true, -1, true, script)
                 .renderChildren(statement, configVariables);
-        String plain = new Renderer(namespace, location, databaseId, false, -1, false)
+        String plain = new Renderer(namespace, location, databaseId, false, -1, false, script)
                 .renderChildren(statement, configVariables);
         List<String> variants = new ArrayList<>();
-        Renderer first = new Renderer(namespace, location, databaseId, false, 0, false);
+        Renderer first = new Renderer(namespace, location, databaseId, false, 0, false, script);
         variants.add(SqlText.format(first.renderChildren(statement, configVariables)));
         int count = Math.min(first.maxBranches, MAX_VARIANTS);
         for (int b = 1; b < count; b++) {
-            Renderer r = new Renderer(namespace, location, databaseId, false, b, false);
+            Renderer r = new Renderer(namespace, location, databaseId, false, b, false, script);
             variants.add(SqlText.format(r.renderChildren(statement, configVariables)));
         }
         return new Resolved(SqlText.format(annotated), SqlText.format(plain), variants);
@@ -91,18 +99,20 @@ public final class SqlResolver {
         /** -1 ならすべての分岐を残す。0 以上なら、choose でその番号の分岐だけを使う。 */
         private final int branch;
         private final boolean reportWarnings;
+        private final boolean script;
         private final Deque<String> includeStack = new ArrayDeque<>();
         private final Deque<String> namespaceStack = new ArrayDeque<>();
         private int maxBranches = 1;
 
         Renderer(String namespace, String location, String databaseId, boolean annotate, int branch,
-                 boolean reportWarnings) {
+                 boolean reportWarnings, boolean script) {
             this.statementNamespace = namespace == null ? "" : namespace;
             this.location = location;
             this.databaseId = databaseId == null ? "" : databaseId;
             this.annotate = annotate;
             this.branch = branch;
             this.reportWarnings = reportWarnings;
+            this.script = script;
             this.namespaceStack.push(this.statementNamespace);
         }
 
@@ -145,13 +155,19 @@ public final class SqlResolver {
                 case "property":
                     return "";
                 case "when":
-                    // choose の外に書いても MyBatis は受け付け、if と同じに扱う
-                    return wrap("IF " + attr(node, "test"), renderChildren(node, vars), "END IF");
                 case "otherwise":
-                    // choose の外の otherwise は、MyBatis は中身をそのまま使う
-                    return renderChildren(node, vars);
+                    // <script> では choose の外でも受け付ける（when は if と同じ、otherwise は中身をそのまま使う）。
+                    // mapper XML では DTD の検証で読み込みエラーになる
+                    if (reportWarnings && !script) {
+                        warn.accept(location + ": choose の外の <" + node.name() + "> は mapper XML では使えません"
+                                + "（実行するとエラーになります）");
+                    }
+                    return node.name().equals("when")
+                            ? wrap("IF " + attr(node, "test"), renderChildren(node, vars), "END IF")
+                            : renderChildren(node, vars);
                 default:
-                    // MyBatis は知らない要素があると読み込みに失敗する（mapper XML は DTD の検証で、<script> は「Unknown element <b> in SQL statement.」で）
+                    // MyBatis は知らない要素があると読み込みに失敗する（mapper XML は DTD の検証で、
+                    // <script> は「Unknown element <b> in SQL statement.」で）
                     if (reportWarnings) {
                         warn.accept(location + ": <" + node.name() + "> は MyBatis の SQL の中では使えない要素です"
                                 + "（実行するとエラーになります）。ここでは中の文字だけを使いました");
@@ -285,7 +301,7 @@ public final class SqlResolver {
             if (!annotate) {
                 return "";
             }
-            String inner = new Renderer(statementNamespace, location, databaseId, false, -1, false)
+            String inner = new Renderer(statementNamespace, location, databaseId, false, -1, false, script)
                     .renderChildren(node, vars);
             StringBuilder head = new StringBuilder("SELECTKEY");
             for (String key : List.of("order", "keyProperty", "keyColumn", "resultType", "statementType")) {

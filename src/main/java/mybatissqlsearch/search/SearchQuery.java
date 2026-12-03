@@ -52,7 +52,7 @@ public final class SearchQuery {
     }
 
     private static final List<String> FILTER_KINDS = List.of(
-            "table", "select", "insert", "update", "delete", "col", "column", "source", "db", "parse");
+            "table", "select", "insert", "update", "delete", "col", "column", "source", "db", "parse", "called");
 
     /** 句を指定する列の条件の名前と、その句。 */
     private static final Map<String, Set<Clause>> CLAUSE_KINDS = Map.ofEntries(
@@ -184,7 +184,7 @@ public final class SearchQuery {
     }
 
     private static boolean isNameFilter(String kind) {
-        return !kind.equals("source") && !kind.equals("db") && !kind.equals("parse");
+        return !kind.equals("source") && !kind.equals("db") && !kind.equals("parse") && !kind.equals("called");
     }
 
     /** テーブル名・列名の * と ? を正規表現にする。大文字と小文字は区別しない。 */
@@ -326,6 +326,15 @@ public final class SearchQuery {
                 for (String value : f.values()) {
                     String v = value.toLowerCase(Locale.ROOT);
                     if (v.equals("ok") ? a.parsed() : v.equals("ng") && !a.parsed()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case "called" -> {
+                for (String value : f.values()) {
+                    String v = value.toLowerCase(Locale.ROOT);
+                    if (v.equals("yes") ? !s.callers().isEmpty() : v.equals("no") && s.callers().isEmpty()) {
                         return true;
                     }
                 }

@@ -124,4 +124,15 @@ class SqlAnalyzerTest {
         assertEquals(0, a.failed());
         assertEquals("a(R), b(R)", a.tablesLabel());
     }
+
+    @Test
+    void emptySqlIsNotGuessed() {
+        SqlAnalysis empty = SqlAnalyzer.analyze(List.of(" "), "", "SELECT");
+        assertFalse(empty.parsed());
+        // 空の SQL からはテーブルを推定していないので、推定の印を付けない
+        assertFalse(empty.heuristic());
+        assertEquals("SQL が空です", empty.error());
+        SqlAnalysis broken = SqlAnalyzer.analyze(List.of("SELECT FROM WHERE x"), "SELECT FROM WHERE x", "SELECT");
+        assertTrue(broken.heuristic());
+    }
 }

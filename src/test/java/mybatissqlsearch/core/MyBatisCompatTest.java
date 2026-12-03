@@ -129,10 +129,40 @@ class MyBatisCompatTest {
         assertEquals("SELECT * FROM t WHERE x = 1", get(r, "m.E.bold").searchText());
         assertEquals(1, r.warnings().stream().filter(w -> w.contains("<b> は MyBatis の SQL の中では使えない")).count(),
                 r.warnings().toString());
-        // choose の外の when と otherwise は MyBatis でも使えるので、警告しない
+        // choose の外の when と otherwise は、mapper XML では DTD の検証で読み込みエラーになるので警告する
         assertEquals("SELECT * FROM t WHERE a = #{a} ORDER BY id", get(r, "m.E.bareWhen").searchText());
         assertTrue(get(r, "m.E.bareWhen").annotatedSql().contains("IF a"), get(r, "m.E.bareWhen").annotatedSql());
-        assertEquals(1, r.warnings().size(), r.warnings().toString());
+        assertEquals(1, r.warnings().stream().filter(w -> w.contains("choose の外の <when>")).count(),
+                r.warnings().toString());
+        assertEquals(1, r.warnings().stream().filter(w -> w.contains("choose の外の <otherwise>")).count(),
+                r.warnings().toString());
+        assertEquals(3, r.warnings().size(), r.warnings().toString());
+    }
+
+    @Test
+    void bareWhenInScriptIsAccepted() throws Exception {
+        write("p/M.java", """
+                package p;
+                import org.apache.ibatis.annotations.*;
+                public interface M {
+                    @Select("<script>SELECT * FROM t <when test='a != null'>WHERE a = #{a}</when></script>")
+                    Object bare(Object a);
+                }
+                """);
+        LoadResult r = load();
+        assertEquals("SELECT * FROM t WHERE a = #{a}", get(r, "p.M.bare").searchText());
+        // <script> は DTD で検証しないので、MyBatis は choose の外の when を if と同じに扱う
+        assertTrue(r.warnings().isEmpty(), r.warnings().toString());
+    }
+
+    @Test
+    void mapperWithoutDoctypeIsWarned() throws Exception {
+        write("m/N.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<mapper namespace=\"m.N\"><select id=\"s\">SELECT 1</select></mapper>");
+        LoadResult r = load();
+        assertEquals("SELECT 1", get(r, "m.N.s").searchText());
+        assertEquals(1, r.warnings().stream().filter(w -> w.contains("DOCTYPE がありません")).count(),
+                r.warnings().toString());
     }
 
     @Test

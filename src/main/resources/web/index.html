@@ -285,6 +285,7 @@
     <tr><td><code>source:xml</code><br><code>source:annotation</code><br><code>source:provider</code><br><code>source:java</code></td><td>mapper XML の文、<code>@Select</code> などのアノテーションの文、<code>@SelectProvider</code> などの文、Java に書いたすべての文</td></tr>
     <tr><td><code>db:mysql</code><br><code>db:none</code></td><td><code>databaseId</code> が <code>mysql</code> の文、<code>databaseId</code> の無い文</td></tr>
     <tr><td><code>parse:ng</code></td><td>構文解析できなかった文（テーブルは FROM などの直後の名前から推定）</td></tr>
+    <tr><td><code>called:no</code><br><code>called:yes</code></td><td>Java のコードに呼び出し元が見つからない文、見つかった文</td></tr>
   </table>
   <p class="note">SQL の中の改行や連続する空白は 1 つの空白として扱うので、改行をまたぐ語句も見つかります。検索は、条件のコメントを除いた SQL に対して行います。</p>
   <p class="note">キー操作: <kbd>Ctrl+K</kbd> 検索欄へ移動、<kbd>↑</kbd> <kbd>↓</kbd> 一覧の選択を移動、<kbd>Enter</kbd> ファイルを開く（一覧で）、<kbd>F3</kbd> / <kbd>Shift+F3</kbd> 次 / 前の一致、<kbd>Esc</kbd> 検索欄を空にする</p>

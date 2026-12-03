@@ -1,0 +1,25 @@
+# push と pull request のたびに、Windows と Java 17（対応する最も古い版）でビルドしてテストを実行する
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: ビルドとテスト
+        run: mvn -B package
+      - name: テストの結果
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports

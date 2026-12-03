@@ -20,8 +20,10 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import mybatissqlsearch.javasrc.CallerFinder;
 import mybatissqlsearch.javasrc.JavaMapperReader;
 import mybatissqlsearch.javasrc.JavaSources;
+import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
 import mybatissqlsearch.model.SqlStatement;
@@ -50,6 +52,7 @@ public final class MapperScanner {
             "target", "build", "bin", "out");
     private static final Pattern MAPPER_ROOT = Pattern.compile("<mapper[\\s>]");
     private static final Pattern CONFIG_ROOT = Pattern.compile("<configuration[\\s>]");
+    private static final Pattern MAPPER_DOCTYPE = Pattern.compile("<!DOCTYPE\\s+mapper[\\s>]");
     private static final Pattern XML_ENCODING = Pattern.compile(
             "^\\s*<\\?xml[^>]*encoding\\s*=\\s*[\"']([A-Za-z0-9._:-]+)[\"']");
 
@@ -101,17 +104,28 @@ public final class MapperScanner {
                 "Java のソースを読み込み中: " + n + " / " + files.java().size()));
         resolved.addAll(fromJava);
 
+        report.accept("呼び出し元を探し中");
+        List<String[]> ids = resolved.stream().map(r -> new String[] {r.namespace(), r.id()}).toList();
+        Map<String, List<Caller>> callers = new CallerFinder(sources, ids).find(files.java(), n -> report.accept(
+                "呼び出し元を探し中: " + n + " / " + files.java().size()));
+
         warnDuplicates(resolved, warnings);
 
         report.accept("SQL を構文解析中: " + resolved.size() + " 件");
-        List<SqlStatement> statements = resolved.parallelStream().map(MapperScanner::analyze).toList();
+        List<SqlStatement> statements = resolved.parallelStream()
+                .map(r -> analyze(r, callers.getOrDefault(qualify(r.namespace(), r.id()), List.of())))
+                .toList();
 
         report.accept("読み込み完了");
         return new LoadResult(root, statements, mappers.size(), javaReader.mapperFileCount(),
                 new ArrayList<>(warnings));
     }
 
-    private static SqlStatement analyze(ResolvedStatement r) {
+    private static String qualify(String namespace, String id) {
+        return namespace == null || namespace.isEmpty() ? id : namespace + "." + id;
+    }
+
+    private static SqlStatement analyze(ResolvedStatement r, List<Caller> callers) {
         SqlResolver.Resolved sql = r.resolved();
         SqlAnalysis analysis;
         try {
@@ -122,7 +136,7 @@ public final class MapperScanner {
         }
         return new SqlStatement(r.file(), r.relativePath(), r.namespace(), r.id(), r.type(), r.databaseId(),
                 r.source(), r.startLine(), r.endLine(), sql.annotated(), sql.plain(),
-                SqlText.collapse(sql.plain()), r.raw(), List.copyOf(r.notes()), analysis);
+                SqlText.collapse(sql.plain()), r.raw(), List.copyOf(r.notes()), analysis, List.copyOf(callers));
     }
 
     /** mapper XML なら読み込んで返す。mybatis-config.xml なら properties を読んで null を返す。 */
@@ -164,6 +178,10 @@ public final class MapperScanner {
         }
         if (!"mapper".equals(node.name())) {
             return null;
+        }
+        if (!MAPPER_DOCTYPE.matcher(text).find()) {
+            warnings.add(relative + ": DOCTYPE がありません。MyBatis は mapper XML を DTD で検証するので、"
+                    + "DOCTYPE の無いファイルは読み込みでエラーになります");
         }
         String namespace = node.attr("namespace") == null ? "" : node.attr("namespace").trim();
         return new Mapper(file, relative, namespace, node, text.split("\\r\\n|\\n|\\r", -1));

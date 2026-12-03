@@ -39,6 +39,13 @@
       <version>5.10.2</version>
       <scope>test</scope>
     </dependency>
+    <!-- テストだけで使う。同じ mapper を実際の MyBatis でも組み立てて、展開した SQL を比べる -->
+    <dependency>
+      <groupId>org.mybatis</groupId>
+      <artifactId>mybatis</artifactId>
+      <version>3.5.14</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

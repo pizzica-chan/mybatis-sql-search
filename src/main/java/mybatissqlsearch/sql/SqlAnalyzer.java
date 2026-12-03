@@ -126,7 +126,8 @@ public final class SqlAnalyzer {
             guessed.computeIfAbsent(name, k -> EnumSet.noneOf(Op.class)).add(op);
             first = false;
         }
-        return new SqlAnalysis(false, true, firstError == null ? "SQL が空です" : firstError,
+        // SQL が空なら、推定もしていない（heuristic を false にする）
+        return new SqlAnalysis(false, failed > 0, firstError == null ? "SQL が空です" : firstError,
                 failed, failed, guessed, Map.of());
     }
 

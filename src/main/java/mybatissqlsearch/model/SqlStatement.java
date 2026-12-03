@@ -21,6 +21,7 @@ import java.util.List;
  * @param rawSource    元の記述（XML か Java のソース）
  * @param notes        展開や解析での注意（lang 属性、Provider からの推定など）
  * @param analysis     SQL の構文解析の結果
+ * @param callers      文を呼び出している Java のコード（型の名前から推定したもの）
  */
 public record SqlStatement(
         Path file,
@@ -37,7 +38,8 @@ public record SqlStatement(
         String searchText,
         String rawSource,
         List<String> notes,
-        SqlAnalysis analysis) {
+        SqlAnalysis analysis,
+        List<Caller> callers) {
 
     /** 文を書いた場所の種類。 */
     public enum Source {
