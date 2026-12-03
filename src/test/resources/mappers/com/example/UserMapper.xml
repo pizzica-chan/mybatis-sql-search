@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.example.UserMapper">
+
+  <sql id="userColumns">
+    u.id, u.name, u.email
+  </sql>
+
+  <sql id="tableName">${prefix}users</sql>
+
+  <!-- ユーザーを条件で探す -->
+  <select id="findUsers"
+          resultType="User">
+    SELECT
+      <include refid="userColumns"/>
+    FROM <include refid="tableName"><property name="prefix" value="app_"/></include> u
+    <where>
+      <if test="name != null">
+        AND u.name LIKE #{name}
+      </if>
+      <if test="email != null">
+        AND u.email = #{email}
+      </if>
+    </where>
+    <choose>
+      <when test="sort == 'name'">ORDER BY u.name</when>
+      <otherwise>ORDER BY u.id</otherwise>
+    </choose>
+  </select>
+
+  <select id="findByIds" resultType="User">
+    SELECT <include refid="userColumns"/>
+    FROM users u
+    JOIN departments d ON d.id = u.dept_id
+    WHERE u.id IN
+    <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    <![CDATA[ AND u.age >= 20 ]]>
+  </select>
+
+  <update id="updateUser">
+    UPDATE users
+    <set>
+      <if test="name != null">name = #{name},</if>
+      <if test="email != null">email = #{email},</if>
+    </set>
+    WHERE id = #{id}
+  </update>
+
+  <insert id="insertUser">
+    <selectKey keyProperty="id" order="BEFORE" resultType="long">
+      SELECT nextval('user_seq')
+    </selectKey>
+    <bind name="pattern" value="'%' + name + '%'"/>
+    INSERT INTO users (id, name)
+    <trim prefix="VALUES (" suffix=")" suffixOverrides=",">
+      #{id}, #{name},
+    </trim>
+  </insert>
+
+  <delete id="deleteOld">
+    DELETE FROM users WHERE created_at &lt; #{date}
+    <include refid="com.example.CommonMapper.tenantFilter"><property name="alias" value="users"/></include>
+  </delete>
+
+  <select id="countAll" resultType="int">
+    SELECT COUNT(*) FROM users a, user_roles r, roles WHERE a.id = r.user_id
+    <include refid="missingFragment"/>
+  </select>
+</mapper>

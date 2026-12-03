@@ -1,0 +1,241 @@
+package mybatissqlsearch.web;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.prefs.Preferences;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+class WebServerTest {
+
+    private static final String PREFS_NODE = "mybatissqlsearch-test";
+    private static WebServer server;
+    private static String base;
+    private static String token;
+    private static final HttpClient CLIENT = HttpClient.newHttpClient();
+
+    @BeforeAll
+    static void start() throws Exception {
+        System.setProperty("mybatissqlsearch.prefsNode", PREFS_NODE);
+        server = WebServer.start(0, new AppState(), new Settings(), () -> { });
+        base = "http://127.0.0.1:" + server.port();
+        String html = get("/", null).body();
+        Matcher m = Pattern.compile("name=\"app-token\" content=\"([0-9a-f]+)\"").matcher(html);
+        assertTrue(m.find(), "HTML に合言葉が埋め込まれていること");
+        token = m.group(1);
+
+        Path root = Paths.get(WebServerTest.class.getResource("/mappers").toURI());
+        HttpResponse<String> load = post("/api/load", "folder=" + enc("\"" + root + "\""), token);
+        assertEquals(200, load.statusCode(), load.body());
+        for (int i = 0; i < 100 && get("/api/state", token).body().contains("\"loading\":true"); i++) {
+            Thread.sleep(50);
+        }
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        server.stop();
+        Preferences.userRoot().node(PREFS_NODE).removeNode();
+    }
+
+    @Test
+    void rejectsRequestsWithoutToken() throws Exception {
+        assertEquals(403, get("/api/state", null).statusCode());
+        assertEquals(403, get("/api/state", "wrong").statusCode());
+        assertEquals(200, get("/api/ping", null).statusCode());
+    }
+
+    @Test
+    void rejectsOtherOrigins() throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/shutdown"))
+                .header("X-Token", token).header("Origin", "http://evil.example")
+                .POST(HttpRequest.BodyPublishers.noBody()).build();
+        assertEquals(403, CLIENT.send(req, HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
+
+    @Test
+    void stateAfterLoad() throws Exception {
+        String body = get("/api/state", token).body();
+        assertTrue(body.contains("\"statements\":31"), body);
+        assertTrue(body.contains("\"mapperFiles\":4"), body);
+        assertTrue(body.contains("\"warnings\":6"), body);
+        assertTrue(body.contains("\"recentFolders\":[\""), body);
+    }
+
+    @Test
+    void searchReturnsHitsWithSnippet() throws Exception {
+        String body = get("/api/search?q=" + enc("d.id=u.dept_id") + "&types=SELECT,DELETE", token).body();
+        assertTrue(body.contains("\"total\":1"), body);
+        assertTrue(body.contains("\"id\":\"findByIds\""), body);
+        assertTrue(body.contains("\"ranges\":[["), body);
+        assertTrue(body.contains("\"typeCounts\":{\"SELECT\":1,\"INSERT\":0,\"UPDATE\":0,\"DELETE\":0}"), body);
+    }
+
+    @Test
+    void invalidRegexIsReported() throws Exception {
+        String body = get("/api/search?mode=regex&q=" + enc("(abc"), token).body();
+        assertTrue(body.contains("\"error\":\"正規表現が正しくありません"), body);
+    }
+
+    @Test
+    void statementDetailAndStaleGeneration() throws Exception {
+        String search = get("/api/search?q=" + enc("tenant_id"), token).body();
+        Matcher idx = Pattern.compile("\"idx\":(\\d+)").matcher(search);
+        assertTrue(idx.find(), search);
+        Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(search);
+        assertTrue(gen.find(), search);
+        String body = get("/api/statement?idx=" + idx.group(1) + "&gen=" + gen.group(1)
+                + "&q=tenant_id", token).body();
+        assertTrue(body.contains("\"fullId\":\"com.example.UserMapper.deleteOld\""), body);
+        assertTrue(body.contains("\"raw\":{\"text\":\"\\u003cdelete id="), body);
+        assertEquals(409, get("/api/statement?idx=" + idx.group(1) + "&gen=999", token).statusCode());
+    }
+
+    @Test
+    void exportCsv() throws Exception {
+        String body = get("/api/export?q=" + enc("出荷済み"), token).body();
+        assertTrue(body.startsWith("\uFEFF\"種類\""), body);
+        assertTrue(body.contains("\"SELECT\",\"jp.example.OrderMapper\",\"findOrders\""), body);
+    }
+
+    @Test
+    void crudTableCountsStatementsPerTable() throws Exception {
+        String body = get("/api/tables?q=" + enc("table:users"), token).body();
+        // users を使う文: findByIds(R), updateUser(U), insertUser(C), deleteOld(D), countAll(R)
+        assertTrue(body.contains("{\"name\":\"users\",\"c\":1,\"r\":2,\"u\":1,\"d\":1,\"total\":5}"), body);
+        assertTrue(body.contains("\"statements\":5"), body);
+    }
+
+    @Test
+    void columnTableCountsStatementsPerClause() throws Exception {
+        String body = get("/api/columns?q=&table=departments", token).body();
+        // departments の列は findByIds の JOIN の d.id だけ
+        assertTrue(body.contains("{\"name\":\"departments.id\",\"select\":0,\"join\":1,\"where\":0,\"group\":0,"
+                + "\"having\":0,\"order\":0,\"set\":0,\"value\":0,\"other\":0,\"total\":1}"), body);
+        assertTrue(body.contains("\"columnCount\":1"), body);
+    }
+
+    @Test
+    void schemaListsTablesAndColumns() throws Exception {
+        String body = get("/api/schema", token).body();
+        assertTrue(body.contains("{\"name\":\"departments\",\"columns\":[\"id\"]}"), body);
+    }
+
+    @Test
+    void statementShowsColumnClauses() throws Exception {
+        String hits = get("/api/search?q=" + enc("join:users.dept_id"), token).body();
+        Matcher m = Pattern.compile("\"idx\":(\\d+)").matcher(hits);
+        assertTrue(m.find(), hits);
+        Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(hits);
+        assertTrue(gen.find(), hits);
+        String body = get("/api/statement?idx=" + m.group(1) + "&gen=" + gen.group(1), token).body();
+        assertTrue(body.contains("{\"name\":\"users.dept_id\",\"clauses\":[\"JOIN\"]}"), body);
+    }
+
+    @Test
+    void searchHitsCarrySourceAndTables() throws Exception {
+        String body = get("/api/search?q=" + enc("source:provider table:account_history"), token).body();
+        assertTrue(body.contains("\"total\":2"), body);
+        assertTrue(body.contains("\"sourceLabel\":\"Provider\""), body);
+        assertTrue(body.contains("{\"name\":\"account_history\",\"ops\":\"D\"}"), body);
+    }
+
+    @Test
+    void loadRejectsMissingFolder() throws Exception {
+        HttpResponse<String> r = post("/api/load", "folder=" + enc("C:\\no\\such\\folder"), token);
+        assertEquals(400, r.statusCode());
+        assertTrue(r.body().contains("フォルダが見つかりません"), r.body());
+    }
+
+    @Test
+    void loadRejectsFile() throws Exception {
+        Path file = Paths.get(WebServerTest.class.getResource("/mappers").toURI()).resolve("mybatis-config.xml");
+        HttpResponse<String> r = post("/api/load", "folder=" + enc(file.toString()), token);
+        assertEquals(400, r.statusCode());
+        assertTrue(r.body().contains("ファイルが指定されています"), r.body());
+    }
+
+    @Test
+    void searchIsSortedBeforeTheLimit() throws Exception {
+        // 並べ替えはサーバーで行い、上限で切る前に全件を並べる
+        List<String> ids = new ArrayList<>();
+        Matcher m = Pattern.compile("\"namespace\":\"([^\"]*)\",\"id\":\"([^\"]*)\"")
+                .matcher(get("/api/search?q=&sort=id", token).body());
+        while (m.find()) {
+            ids.add(m.group(1) + "." + m.group(2));
+        }
+        assertEquals(31, ids.size(), ids.toString());
+        List<String> sorted = new ArrayList<>(ids);
+        sorted.sort(WebServer::compareNatural);
+        assertEquals(sorted, ids);
+
+        List<String> types = new ArrayList<>();
+        Matcher t = Pattern.compile("\"type\":\"([A-Z]+)\"").matcher(get("/api/search?q=&sort=type", token).body());
+        while (t.find()) {
+            types.add(t.group(1));
+        }
+        List<String> order = List.of("SELECT", "INSERT", "UPDATE", "DELETE");
+        for (int i = 1; i < types.size(); i++) {
+            assertTrue(order.indexOf(types.get(i - 1)) <= order.indexOf(types.get(i)), types.toString());
+        }
+    }
+
+    @Test
+    void naturalOrderComparesNumbersAsNumbers() {
+        List<String> names = new ArrayList<>(List.of("m.Find10", "m.find2", "m.find02x", "m.find1", "M.a"));
+        names.sort(WebServer::compareNatural);
+        assertEquals(List.of("M.a", "m.find1", "m.find2", "m.find02x", "m.Find10"), names);
+    }
+
+    @Test
+    void getIsNotAllowedForActions() throws Exception {
+        assertEquals(405, get("/api/shutdown", token).statusCode());
+    }
+
+    @Test
+    void editorCommandIsSplitWithoutShell() {
+        assertEquals(List.of("code", "-g", "C:\\a b\\M.xml:12"),
+                EditorCommand.build("code -g \"{file}:{line}\"", "C:\\a b\\M.xml", 12));
+        assertEquals(List.of("C:\\Program Files\\Notepad++\\notepad++.exe", "-n3", "x & y.xml"),
+                EditorCommand.build("\"C:\\Program Files\\Notepad++\\notepad++.exe\" -n{line} \"{file}\"", "x & y.xml", 3));
+    }
+
+    @Test
+    void cleanPathRemovesQuotes() {
+        assertEquals("C:\\a b", WebServer.cleanPath("  \"C:\\a b\"  "));
+    }
+
+    private static HttpResponse<String> get(String path, String tok) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + path));
+        if (tok != null) {
+            b.header("X-Token", tok);
+        }
+        return CLIENT.send(b.GET().build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpResponse<String> post(String path, String form, String tok) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(base + path))
+                .header("X-Token", tok)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build();
+        return CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String enc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+}

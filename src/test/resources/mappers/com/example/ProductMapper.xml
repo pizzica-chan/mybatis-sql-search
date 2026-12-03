@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.example.ProductMapper">
+
+  <sql id="limitClause" databaseId="mysql">LIMIT 10</sql>
+  <sql id="limitClause" databaseId="oracle">FETCH FIRST 10 ROWS ONLY</sql>
+  <sql id="limitClause">LIMIT 5</sql>
+
+  <select id="topProducts" databaseId="mysql">
+    SELECT p.id, p.name FROM ${schema}.products p ORDER BY p.price DESC <include refid="limitClause"/>
+  </select>
+  <select id="topProducts" databaseId="oracle">
+    SELECT p.id, p.name FROM ${schema}.products p ORDER BY p.price DESC <include refid="limitClause"/>
+  </select>
+  <select id="topProducts">
+    SELECT p.id, p.name FROM ${schema}.products p ORDER BY p.price DESC <include refid="limitClause"/>
+  </select>
+
+  <select id="withDefault">SELECT * FROM ${archiveTable:product_archive}</select>
+
+  <update id="moveStock">
+    UPDATE stock s SET s.qty = s.qty - #{qty}
+    WHERE s.product_id IN (SELECT id FROM products WHERE code = #{code})
+  </update>
+
+  <insert id="copyProducts">
+    INSERT INTO product_history (id, name) SELECT id, name FROM products
+  </insert>
+
+  <select id="chooseOrder" lang="raw">
+    SELECT id FROM products
+    <choose>
+      <when test="sort == 'id'">ORDER BY id</when>
+      <otherwise>ORDER BY name</otherwise>
+    </choose>
+  </select>
+
+  <insert id="audit">INSERT INTO ${audit} (msg) VALUES (#{msg})</insert>
+
+  <select id="sortBy">SELECT id FROM products ORDER BY ${column} ${direction}</select>
+
+  <select id="dupe">SELECT 1</select>
+  <select id="dupe">SELECT 2</select>
+</mapper>

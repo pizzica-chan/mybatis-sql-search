@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.example.CommonMapper">
+  <sql id="tenantFilter">
+    AND ${alias}.tenant_id = #{tenantId}
+    <include refid="softDelete"/>
+  </sql>
+
+  <sql id="softDelete">AND ${alias}.deleted = 0</sql>
+
+  <sql id="loopA"><include refid="loopB"/></sql>
+  <sql id="loopB"><include refid="loopA"/></sql>
+
+  <select id="loop" resultType="int">SELECT 1 FROM dual <include refid="loopA"/></select>
+</mapper>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.BrokenMapper">
+  <select id="broken">
+    SELECT * FROM t WHERE a < 1
+  </select>
+</mapper>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="Shift_JIS"?>
+<mapper namespace="jp.example.OrderMapper">
+  <!-- 注文を探す -->
+  <select id="findOrders">
+    SELECT o.注文番号, o.金額 FROM 注文 o WHERE o.状態 = '出荷済み'
+  </select>
+</mapper>

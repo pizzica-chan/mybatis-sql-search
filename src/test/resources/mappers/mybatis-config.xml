@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE configuration PUBLIC "-//mybatis.org//DTD Config 3.0//EN" "https://mybatis.org/dtd/mybatis-3-config.dtd">
+<configuration>
+  <!-- 子の property を読んだあとに resource のファイルを読むので、schema は db.properties の値になる -->
+  <properties resource="config/db.properties">
+    <property name="schema" value="main"/>
+  </properties>
+  <mappers>
+    <mapper resource="com/example/UserMapper.xml"/>
+  </mappers>
+</configuration>

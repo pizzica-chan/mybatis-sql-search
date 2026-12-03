@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="app-token" content="__TOKEN__">
+<title>MyBatis SQL Search</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22">MyBatis SQL Search</div>
+  <form id="folder-form" class="folder" autocomplete="off">
+    <input id="folder" list="recent-folders" spellcheck="false"
+           placeholder="mapper XML や mapper の Java のソースがあるフォルダのパス（例: C:\work\app）">
+    <datalist id="recent-folders"></datalist>
+    <button type="button" id="browse">参照…</button>
+    <button type="submit" id="load" class="primary">読み込み</button>
+  </form>
+  <div class="top-actions">
+    <button type="button" id="warnings-btn" class="ghost warn" hidden>警告 <span id="warnings-count"></span></button>
+    <button type="button" id="settings-btn" class="ghost">設定</button>
+    <button type="button" id="quit-btn" class="ghost">終了</button>
+  </div>
+</header>
+
+<section class="searchbar">
+  <div class="search-wrap">
+    <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><line x1="12.6" y1="12.6" x2="17" y2="17"/></svg>
+    <input id="q" type="search" spellcheck="false" autocomplete="off"
+           placeholder="SQL の内容で検索（例: users email　&quot;order by u.id&quot;　-delete　update:users　cond:users.email）">
+    <kbd class="hint">Ctrl+K</kbd>
+  </div>
+  <div class="options">
+    <div class="segmented" id="mode" role="radiogroup" aria-label="検索の方法">
+      <button type="button" data-mode="all" role="radio" title="空白で区切った語をすべて含む文">すべての語</button>
+      <button type="button" data-mode="any" role="radio" title="空白で区切った語のどれかを含む文">いずれかの語</button>
+      <button type="button" data-mode="regex" role="radio" title="Java の正規表現で探す">正規表現</button>
+    </div>
+    <label class="check"><input type="checkbox" id="opt-case">大文字・小文字を区別</label>
+    <label class="check"><input type="checkbox" id="opt-word">単語単位</label>
+    <label class="check" title="SQL に加えて、namespace.id とファイルのパスも検索します"><input type="checkbox" id="opt-ids">ID・ファイル名も検索</label>
+    <div class="chips" id="types" aria-label="文の種類">
+      <button type="button" class="chip t-SELECT" data-type="SELECT">SELECT <span class="count"></span></button>
+      <button type="button" class="chip t-INSERT" data-type="INSERT">INSERT <span class="count"></span></button>
+      <button type="button" class="chip t-UPDATE" data-type="UPDATE">UPDATE <span class="count"></span></button>
+      <button type="button" class="chip t-DELETE" data-type="DELETE">DELETE <span class="count"></span></button>
+    </div>
+    <div class="actions">
+      <button type="button" id="builder-btn" class="ghost small" title="テーブルや列と、列を書いた句（WHERE や JOIN など）を選んで、絞り込みの条件を作ります">条件を組み立てる</button>
+      <button type="button" id="help-btn" class="ghost small">検索の書き方</button>
+      <button type="button" id="export-btn" class="ghost small" title="検索に一致した文を CSV ファイルに出力します">CSV に出力</button>
+    </div>
+  </div>
+  <div id="search-error" class="search-error" hidden></div>
+</section>
+
+<main class="main" id="main">
+  <section class="results" id="results-pane">
+    <div class="pane-head">
+      <div class="segmented compact" id="list-view" role="tablist" aria-label="一覧の表示">
+        <button type="button" role="tab" data-list="statements" title="検索に一致した文の一覧">文の一覧</button>
+        <button type="button" role="tab" data-list="tables" title="検索に一致した文が、テーブルごとにどの操作をしているかの表">テーブル（CRUD）</button>
+        <button type="button" role="tab" data-list="columns" title="検索に一致した文が、列ごとにどの句（WHERE や JOIN など）でその列を使っているかの表">列の使われ方</button>
+      </div>
+      <span id="result-summary" class="summary"></span>
+      <label class="sort" id="sort-label">並び順
+        <select id="sort">
+          <option value="file">ファイルの順</option>
+          <option value="id">namespace.id の順</option>
+          <option value="type">種類の順</option>
+        </select>
+      </label>
+    </div>
+    <ol id="results" class="result-list" tabindex="0" aria-label="検索結果"></ol>
+    <div id="crud" class="crud" hidden>
+      <div class="crud-head">
+        <div id="crud-summary" class="note"></div>
+        <input id="crud-filter" type="search" placeholder="テーブル名で絞り込み" spellcheck="false">
+      </div>
+      <div class="crud-scroll">
+        <table class="crud-table">
+          <thead>
+            <tr>
+              <th data-sort="name" class="name">テーブル</th>
+              <th data-sort="c" title="INSERT などで行を作る文の数">C</th>
+              <th data-sort="r" title="SELECT や副問い合わせで読む文の数">R</th>
+              <th data-sort="u" title="UPDATE で行を更新する文の数">U</th>
+              <th data-sort="d" title="DELETE などで行を削除する文の数">D</th>
+              <th data-sort="total" title="テーブルを使う文の数">文</th>
+            </tr>
+          </thead>
+          <tbody id="crud-body"></tbody>
+        </table>
+      </div>
+      <p class="note crud-note">数をクリックすると、その操作をする文に絞り込みます（例: <code>update:users</code>）。</p>
+    </div>
+    <div id="colview" class="crud" hidden>
+      <div class="crud-head">
+        <div id="colview-summary" class="note"></div>
+        <input id="colview-table" list="schema-tables" type="search" placeholder="テーブル（例: users）" spellcheck="false"
+               title="入れたテーブルの列だけを表示します">
+        <input id="colview-filter" type="search" placeholder="列名で絞り込み" spellcheck="false">
+      </div>
+      <div class="crud-scroll">
+        <table class="crud-table col-table">
+          <thead>
+            <tr>
+              <th data-sort="name" class="name">列</th>
+              <th data-sort="select" title="SELECT の列の並びに書いた文の数">SELECT</th>
+              <th data-sort="join" title="JOIN の ON や USING に書いた文の数">JOIN</th>
+              <th data-sort="where" title="WHERE に書いた文の数">WHERE</th>
+              <th data-sort="group" title="GROUP BY に書いた文の数">GROUP</th>
+              <th data-sort="having" title="HAVING に書いた文の数">HAVING</th>
+              <th data-sort="order" title="ORDER BY に書いた文の数">ORDER</th>
+              <th data-sort="set" title="UPDATE の SET の左辺や INSERT の列の並びに書いた（値を書き込む）文の数">SET</th>
+              <th data-sort="value" title="UPDATE の SET の右辺や INSERT の VALUES に書いた文の数">値</th>
+              <th data-sort="total" title="列を使う文の数">文</th>
+            </tr>
+          </thead>
+          <tbody id="colview-body"></tbody>
+        </table>
+      </div>
+      <p class="note crud-note">数をクリックすると、その句でその列を使う文に絞り込みます（例: <code>where:users.email</code>）。副問い合わせの中の列は、外側の句にも数えます。</p>
+    </div>
+    <datalist id="schema-tables"></datalist>
+    <datalist id="schema-columns"></datalist>
+    <div id="results-empty" class="empty"></div>
+    <div id="loading" class="loading" hidden>
+      <div class="spinner"></div>
+      <div id="loading-text">読み込み中…</div>
+    </div>
+  </section>
+
+  <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" title="ドラッグで幅を変える"></div>
+
+  <section class="detail" id="detail-pane">
+    <div id="detail-empty" class="empty">一覧で文を選ぶと、展開した SQL をここに表示します。</div>
+    <div id="detail-body" class="detail-body" hidden>
+      <div class="detail-head">
+        <div class="detail-title">
+          <span id="d-type" class="badge"></span>
+          <span id="d-id" class="mono d-id"></span>
+          <button type="button" id="copy-id" class="icon-btn" title="namespace.id をコピー">コピー</button>
+          <div class="detail-actions">
+            <button type="button" id="open-btn" class="primary" title="文を書いたファイルを開きます（一覧で Enter かダブルクリックでも開けます。エディタは設定で指定できます）">ファイルを開く</button>
+            <button type="button" id="reveal-btn" title="文を書いたファイルを、エクスプローラーで選んだ状態で表示します">エクスプローラー</button>
+            <button type="button" id="copy-btn" title="下に表示している SQL かソースをコピーします">コピー</button>
+          </div>
+        </div>
+        <div class="detail-meta">
+          <span id="d-source" class="tag"></span>
+          <span id="d-db" class="tag db" hidden></span>
+          <span id="d-file" class="mono"></span>
+        </div>
+        <div id="d-analysis" class="analysis"></div>
+      </div>
+      <div class="code-toolbar">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" data-view="sql">展開した SQL</button>
+          <button type="button" role="tab" data-view="raw" id="raw-tab">元の XML</button>
+        </div>
+        <label class="check" id="annotate-label" title="if や choose などの条件を /*IF ...*/ のコメントで表示します"><input type="checkbox" id="opt-annotate" checked>条件をコメントで表示</label>
+        <label class="check"><input type="checkbox" id="opt-wrap">折り返す</label>
+        <span class="spacer"></span>
+        <div class="match-nav" id="match-nav" hidden>
+          <span id="match-pos"></span>
+          <button type="button" id="match-prev" class="icon-btn" title="前の一致（Shift+F3）">▲</button>
+          <button type="button" id="match-next" class="icon-btn" title="次の一致（F3）">▼</button>
+        </div>
+      </div>
+      <div id="code" class="code" tabindex="0"></div>
+    </div>
+  </section>
+</main>
+
+<footer class="statusbar">
+  <span id="status">フォルダを指定して読み込んでください。</span>
+  <span id="loaded-at"></span>
+</footer>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<dialog id="warnings-dialog" class="dialog wide">
+  <h2>読み込み時の警告</h2>
+  <p class="note">解析できなかったファイルや、参照先が見つからない include のように、MyBatis で実行するとエラーになる書き方の一覧です。</p>
+  <input id="warnings-filter" type="search" placeholder="絞り込み" spellcheck="false">
+  <ul id="warnings-list" class="warnings-list mono"></ul>
+  <div class="dialog-actions">
+    <button type="button" id="warnings-copy">すべてコピー</button>
+    <button type="button" class="primary" data-close>閉じる</button>
+  </div>
+</dialog>
+
+<dialog id="settings-dialog" class="dialog">
+  <h2>設定</h2>
+  <form id="settings-form" method="dialog">
+    <label class="field">「ファイルを開く」で使うエディタのコマンド
+      <input id="editor-command" spellcheck="false" placeholder="空欄なら、Windows で .xml や .java に関連付けたアプリで開きます">
+    </label>
+    <p class="note"><code>{file}</code> はファイルのパス、<code>{line}</code> は文の開始行に置き換わります。パスに空白があってもよいように、<code>"{file}"</code> のように " で囲んでください。コマンドが PATH に無いときは、実行ファイルを絶対パスで書きます。</p>
+    <div class="presets">
+      <span>例:</span>
+      <button type="button" class="small" data-preset='code -g "{file}:{line}"'>VS Code</button>
+      <button type="button" class="small" data-preset='notepad++.exe -n{line} "{file}"'>Notepad++</button>
+      <button type="button" class="small" data-preset='sakura.exe -Y={line} "{file}"'>サクラエディタ</button>
+      <button type="button" class="small" data-preset="">関連付け（空欄）</button>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" data-close>キャンセル</button>
+      <button type="submit" class="primary" id="settings-save">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="builder-dialog" class="dialog">
+  <h2>条件を組み立てる</h2>
+  <form id="builder-form" method="dialog" autocomplete="off">
+    <div class="b-row">
+      <span class="b-label">探すもの</span>
+      <div class="segmented" id="b-target" role="radiogroup" aria-label="探すもの">
+        <button type="button" data-target="col" role="radio">列</button>
+        <button type="button" data-target="table" role="radio">テーブル</button>
+      </div>
+    </div>
+    <div class="b-grid">
+      <label class="field">テーブル
+        <input id="b-table" list="schema-tables" spellcheck="false" placeholder="例: users">
+      </label>
+      <label class="field" id="b-col-field">列
+        <input id="b-col" list="schema-columns" spellcheck="false" placeholder="例: email（空欄なら、どの列でも）">
+      </label>
+    </div>
+    <fieldset id="b-clauses" class="b-set">
+      <legend>列を書いた句（選ばなければ、どの句でも）</legend>
+      <label class="check"><input type="checkbox" value="where">WHERE</label>
+      <label class="check"><input type="checkbox" value="join">JOIN</label>
+      <label class="check"><input type="checkbox" value="having">HAVING</label>
+      <label class="check"><input type="checkbox" value="selcol">SELECT</label>
+      <label class="check"><input type="checkbox" value="group">GROUP BY</label>
+      <label class="check"><input type="checkbox" value="order">ORDER BY</label>
+      <label class="check"><input type="checkbox" value="set">SET（書き込む列）</label>
+      <label class="check"><input type="checkbox" value="value">値</label>
+      <button type="button" id="b-cond" class="small" title="WHERE・JOIN・HAVING を選びます">条件に使う句を選ぶ</button>
+    </fieldset>
+    <fieldset id="b-ops" class="b-set" hidden>
+      <legend>テーブルに対する操作</legend>
+      <label class="check"><input type="radio" name="b-op" value="table" checked>どれでも</label>
+      <label class="check"><input type="radio" name="b-op" value="select">読む</label>
+      <label class="check"><input type="radio" name="b-op" value="insert">行を作る</label>
+      <label class="check"><input type="radio" name="b-op" value="update">更新する</label>
+      <label class="check"><input type="radio" name="b-op" value="delete">削除する</label>
+    </fieldset>
+    <label class="check"><input type="checkbox" id="b-negate">条件に合わない文を探す</label>
+    <div class="b-preview">検索欄に足す条件: <code id="b-out"></code></div>
+    <p class="note" id="b-hint"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close>キャンセル</button>
+      <button type="submit" class="primary" id="b-add">検索欄に足す</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="help-dialog" class="dialog">
+  <h2>検索の書き方</h2>
+  <table class="help-table">
+    <tr><td><code>users email</code></td><td><code>users</code> と <code>email</code> の両方を含む文</td></tr>
+    <tr><td><code>"order by u.id"</code></td><td>空白を含む語句を含む文</td></tr>
+    <tr><td><code>users -delete</code></td><td><code>users</code> を含み、<code>delete</code> を含まない文</td></tr>
+    <tr><td><code>a.id=b.id</code></td><td><code>a.id = b.id</code> のように記号の前後に空白がある文も見つかる</td></tr>
+  </table>
+  <h3 class="help-h">絞り込みの条件</h3>
+  <p class="note">SQL を構文解析した結果で絞り込みます。検索語と組み合わせられ、先頭に <code>-</code> を付けると条件に合わない文を探します。名前の中の <code>*</code> と <code>?</code> はワイルドカードで、<code>|</code> は「または」の区切りです。条件を 2 つ以上書くと、すべての条件に合う文だけを残します。正規表現の検索では使えません。「条件を組み立てる」で、選んで作ることもできます。</p>
+  <table class="help-table">
+    <tr><td><code>table:users</code></td><td>テーブル <code>users</code> を使う文（<code>sales.users</code> のようにスキーマを付けた名前も含む）</td></tr>
+    <tr><td><code>select:users</code><br><code>insert:users</code><br><code>update:users</code><br><code>delete:users</code></td><td><code>users</code> を読む・行を作る・更新する・削除する文。副問い合わせで読む文も <code>select:</code> に含む</td></tr>
+    <tr><td><code>col:email</code><br><code>col:users.email</code><br><code>col:users.*</code></td><td>列 <code>email</code> を参照する文。<code>users.*</code> は <code>users</code> のどれかの列</td></tr>
+    <tr><td><code>where:users.email</code><br><code>join:orders.user_id</code></td><td>WHERE に <code>users.email</code> を書いた文、JOIN の ON や USING に <code>orders.user_id</code> を書いた文</td></tr>
+    <tr><td><code>cond:users.email</code></td><td>WHERE・JOIN・HAVING のどれかに <code>users.email</code> を書いた文</td></tr>
+    <tr><td><code>selcol:</code> <code>group:</code> <code>having:</code><br><code>order:</code> <code>set:</code> <code>value:</code></td><td>SELECT の列の並び、GROUP BY、HAVING、ORDER BY、値を書き込む列（UPDATE の SET の左辺、INSERT の列の並び）、書き込む値の式に列を書いた文</td></tr>
+    <tr><td><code>col@where,order:users.id</code></td><td>WHERE か ORDER BY に <code>users.id</code> を書いた文。<code>@</code> のあとに句の名前を <code>,</code> で区切って並べる</td></tr>
+    <tr><td><code>table:users|accounts</code></td><td><code>users</code> か <code>accounts</code> を使う文</td></tr>
+    <tr><td><code>source:xml</code><br><code>source:annotation</code><br><code>source:provider</code><br><code>source:java</code></td><td>mapper XML の文、<code>@Select</code> などのアノテーションの文、<code>@SelectProvider</code> などの文、Java に書いたすべての文</td></tr>
+    <tr><td><code>db:mysql</code><br><code>db:none</code></td><td><code>databaseId</code> が <code>mysql</code> の文、<code>databaseId</code> の無い文</td></tr>
+    <tr><td><code>parse:ng</code></td><td>構文解析できなかった文（テーブルは FROM などの直後の名前から推定）</td></tr>
+  </table>
+  <p class="note">SQL の中の改行や連続する空白は 1 つの空白として扱うので、改行をまたぐ語句も見つかります。検索は、条件のコメントを除いた SQL に対して行います。</p>
+  <p class="note">キー操作: <kbd>Ctrl+K</kbd> 検索欄へ移動、<kbd>↑</kbd> <kbd>↓</kbd> 一覧の選択を移動、<kbd>Enter</kbd> ファイルを開く（一覧で）、<kbd>F3</kbd> / <kbd>Shift+F3</kbd> 次 / 前の一致、<kbd>Esc</kbd> 検索欄を空にする</p>
+  <div class="dialog-actions">
+    <button type="button" class="primary" data-close>閉じる</button>
+  </div>
+</dialog>
+</body>
+</html>
