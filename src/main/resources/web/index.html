@@ -80,6 +80,7 @@
         <button type="button" role="tab" data-list="statements" title="検索に一致した文の一覧">文の一覧</button>
         <button type="button" role="tab" data-list="tables" title="検索に一致した文が、テーブルごとにどの操作をしているかの表">テーブル（CRUD）</button>
         <button type="button" role="tab" data-list="columns" title="検索に一致した文が、列ごとにどの句（WHERE や JOIN など）でその列を使っているかの表">列の使われ方</button>
+        <button type="button" role="tab" data-list="impact" data-tip-title="影響範囲" data-tip="検索に一致した文を呼び出している Java のメソッドを、API やスケジュールなどの入口までさかのぼります。テーブルや列を変えるときに、影響する画面や処理を調べるのに使います。" data-tip-ex="update:users">影響範囲</button>
       </div>
       <span id="result-summary" class="summary"></span>
       <label class="sort" id="sort-label" data-tip="文の一覧の並び順です。">並び順
@@ -140,6 +141,16 @@
         </table>
       </div>
       <p class="note crud-note">数をクリックすると、その句でその列を使う文に絞り込みます（例: <code>where:users.email</code>）。副問い合わせの中の列は、外側の句にも数えます。</p>
+    </div>
+    <div id="impact" class="crud impact" hidden>
+      <div class="crud-head">
+        <div id="impact-summary" class="note"></div>
+        <div class="impact-tools">
+          <label class="check" data-tip="@Test などを付けたテストのメソッドも、入口として表示します。"><input type="checkbox" id="impact-tests">テストも入口にする</label>
+          <button type="button" id="impact-copy" class="small" data-tip="表示している影響範囲を Markdown でコピーします。Issue やレビューのコメントに貼れます。">Markdown をコピー</button>
+        </div>
+      </div>
+      <div id="impact-body" class="impact-body"></div>
     </div>
     <datalist id="schema-tables"></datalist>
     <datalist id="schema-columns"></datalist>

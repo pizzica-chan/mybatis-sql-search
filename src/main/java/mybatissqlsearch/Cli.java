@@ -144,7 +144,9 @@ final class Cli {
                             ? "  ※構文解析できないので推定: " + s.analysis().error() : "  ※" + s.analysis().error()));
             if (!listOnly) {
                 for (Caller c : s.callers()) {
-                    System.out.println("   呼び出し元: " + c.relativePath() + ":" + c.line() + "  " + c.method());
+                    // resultMap のネストした select で実行する文には、コードが呼ぶ文を添える（画面の印と同じ）
+                    System.out.println("   呼び出し元: " + c.relativePath() + ":" + c.line() + "  " + c.method()
+                            + (c.via().isEmpty() ? "" : "  → " + c.via() + "（resultMap）"));
                 }
                 for (String note : s.notes()) {
                     System.out.println("   注意: " + note);

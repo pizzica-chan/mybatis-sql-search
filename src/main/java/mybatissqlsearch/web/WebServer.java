@@ -20,6 +20,7 @@ import java.security.SecureRandom;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -29,6 +30,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.regex.PatternSyntaxException;
+import mybatissqlsearch.core.Impact;
+import mybatissqlsearch.javasrc.CallGraph;
+import mybatissqlsearch.javasrc.JavaSources;
 import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
@@ -146,6 +150,7 @@ final class WebServer {
                 case "/api/schema" -> sendJson(ex, 200, schema());
                 case "/api/files" -> sendJson(ex, 200, files(params));
                 case "/api/file" -> file(ex, params);
+                case "/api/impact" -> impact(ex, params);
                 case "/api/statement" -> statement(ex, params);
                 case "/api/warnings" -> warnings(ex);
                 case "/api/export" -> export(ex, params);
@@ -423,6 +428,9 @@ final class WebServer {
             cm.put("line", c.line());
             cm.put("method", c.method());
             cm.put("code", c.code());
+            if (!c.via().isEmpty()) {
+                cm.put("via", c.via());
+            }
             callers.add(cm);
         }
         m.put("callers", callers);
@@ -750,6 +758,224 @@ final class WebServer {
         sendJson(ex, 200, m);
     }
 
+    // ---- 影響範囲 ----
+
+    /** 影響範囲を調べる文の数の上限 */
+    private static final int MAX_IMPACT_STATEMENTS = 500;
+
+    private record GraphCache(long generation, CallGraph graph) {
+    }
+
+    private volatile GraphCache graphCache;
+    private final Object graphLock = new Object();
+
+    /** 呼び出しの木。読み込んだ世代ごとに、はじめて使うときに作る */
+    private CallGraph callGraph(AppState.Snapshot snap) {
+        GraphCache c = graphCache;
+        if (c != null && c.generation() == snap.generation()) {
+            return c.graph();
+        }
+        synchronized (graphLock) {
+            c = graphCache;
+            if (c != null && c.generation() == snap.generation()) {
+                return c.graph();
+            }
+            // 前の世代の木は、作り直す前に手放す（大きなプロジェクトでは木が大きい）
+            graphCache = null;
+            LoadResult r = snap.result();
+            long started = System.nanoTime();
+            JavaSources sources = new JavaSources(r.root(), r.sourceFiles(), w -> { });
+            CallGraph g = CallGraph.build(sources, r.sourceFiles(), r.xmlBeans(), n -> { });
+            Log.info("呼び出しの木を作りました: Java のソース " + r.sourceFiles().size() + " ファイル、メソッド " + g.size()
+                    + " 個、" + (System.nanoTime() - started) / 1_000_000 + " ミリ秒");
+            graphCache = new GraphCache(snap.generation(), g);
+            return g;
+        }
+    }
+
+    /** 影響範囲を調べる文。検索に一致した文を、ファイルの順に上限まで */
+    private static List<Integer> impactStatements(List<SqlStatement> list, SearchQuery query) {
+        List<Integer> idxs = new ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            if (query.matches(list.get(i))) {
+                idxs.add(i);
+            }
+        }
+        return idxs;
+    }
+
+    /** 検索に一致した文の影響範囲。文を呼び出しているメソッドから、呼び出し元を入口までさかのぼる */
+    private void impact(HttpExchange ex, Map<String, String> params) throws IOException {
+        AppState.Snapshot snap = state.snapshot();
+        long gen = parseLong(params.get("gen"), -1);
+        if (snap == null || gen != snap.generation()) {
+            sendJson(ex, 409, Map.of("error", "stale"));
+            return;
+        }
+        SearchQuery query;
+        try {
+            query = query(params);
+        } catch (PatternSyntaxException e) {
+            sendJson(ex, 400, Map.of("error", "正規表現が正しくありません: " + e.getDescription()));
+            return;
+        }
+        List<SqlStatement> list = snap.result().statements();
+        List<Integer> idxs = impactStatements(list, query);
+        int total = idxs.size();
+        if (idxs.size() > MAX_IMPACT_STATEMENTS) {
+            idxs = idxs.subList(0, MAX_IMPACT_STATEMENTS);
+        }
+        CallGraph g = callGraph(snap);
+        Impact.Result r = Impact.analyze(g, list, idxs);
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("generation", snap.generation());
+        m.put("statementCount", total);
+        m.put("statementsTruncated", total > idxs.size());
+        m.put("truncated", r.truncated());
+        m.put("maxDepth", Impact.MAX_DEPTH);
+        m.put("maxMethods", Impact.MAX_METHODS);
+        m.put("maxRoutes", Impact.MAX_ROUTES);
+        List<Map<String, Object>> statements = new ArrayList<>();
+        for (Impact.StatementImpact si : r.statements()) {
+            SqlStatement s = list.get(si.idx());
+            Map<String, Object> sm = new LinkedHashMap<>();
+            sm.put("idx", si.idx());
+            sm.put("type", s.type());
+            sm.put("fullId", s.fullId());
+            sm.put("file", s.relativePath());
+            sm.put("line", s.startLine());
+            List<Map<String, Object>> callers = new ArrayList<>();
+            for (Impact.Start st : si.starts()) {
+                Map<String, Object> c = new LinkedHashMap<>();
+                c.put("method", st.method());
+                c.put("line", st.line());
+                c.put("file", st.relativePath());
+                c.put("code", st.code());
+                if (!st.via().isEmpty()) {
+                    c.put("via", st.via());
+                }
+                callers.add(c);
+            }
+            sm.put("callers", callers);
+            sm.put("truncated", si.truncated());
+            statements.add(sm);
+        }
+        m.put("statements", statements);
+        Map<String, Object> methods = new LinkedHashMap<>();
+        for (int id : r.methods()) {
+            Map<String, Object> mm = methodJson(g.method(id));
+            List<Map<String, Object>> callers = new ArrayList<>();
+            for (CallGraph.CallSite c : g.callersOf(id)) {
+                callers.add(Map.of("method", c.from(), "line", c.line(), "alternatives", c.alternatives()));
+            }
+            mm.put("callers", callers);
+            methods.put(String.valueOf(id), mm);
+        }
+        // 経路の上の端のメソッドのうち、たどったメソッドに入っていないもの（呼び出し元の情報は要らない）
+        for (Impact.Route route : r.routes()) {
+            for (int id : route.path()) {
+                methods.computeIfAbsent(String.valueOf(id), k -> methodJson(g.method(id)));
+            }
+        }
+        m.put("methods", methods);
+        Map<Integer, Map<String, Object>> tops = new LinkedHashMap<>();
+        for (Impact.Route route : r.routes()) {
+            Map<String, Object> t = tops.computeIfAbsent(route.top(), k -> {
+                Map<String, Object> tm = new LinkedHashMap<>();
+                tm.put("method", route.top());
+                tm.put("kind", route.kind().name());
+                tm.put("routes", new ArrayList<Map<String, Object>>());
+                return tm;
+            });
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> routes = (List<Map<String, Object>>) t.get("routes");
+            routes.add(route.via().isEmpty() ? Map.of("idx", route.idx(), "path", route.path())
+                    : Map.of("idx", route.idx(), "path", route.path(), "via", route.via()));
+        }
+        m.put("tops", new ArrayList<>(tops.values()));
+        sendJson(ex, 200, m);
+    }
+
+    private static Map<String, Object> methodJson(CallGraph.Method m) {
+        Map<String, Object> mm = new LinkedHashMap<>();
+        mm.put("id", m.id());
+        mm.put("name", m.displayName());
+        mm.put("type", m.type());
+        mm.put("file", m.relativePath());
+        mm.put("line", m.line());
+        if (m.entry() != null) {
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("kind", m.entry().kind().name());
+            e.put("kindLabel", m.entry().kind().label());
+            e.put("label", m.entry().label());
+            mm.put("entry", e);
+        }
+        return mm;
+    }
+
+    /** 影響範囲の CSV。経路ごとに 1 行 */
+    private String impactCsv(AppState.Snapshot snap, SearchQuery query) {
+        List<SqlStatement> list = snap.result().statements();
+        List<Integer> idxs = impactStatements(list, query);
+        if (idxs.size() > MAX_IMPACT_STATEMENTS) {
+            idxs = idxs.subList(0, MAX_IMPACT_STATEMENTS);
+        }
+        CallGraph g = callGraph(snap);
+        Impact.Result r = Impact.analyze(g, list, idxs);
+        StringBuilder sb = new StringBuilder("﻿");
+        csvRow(sb, List.of("入口の種類", "入口", "入口のメソッド", "入口のファイル", "行", "文の種類", "文", "文のファイル",
+                "文の行", "呼び出しの経路"));
+        Set<Integer> withRoute = new HashSet<>();
+        for (Impact.Route route : r.routes()) {
+            CallGraph.Method top = g.method(route.top());
+            SqlStatement s = list.get(route.idx());
+            withRoute.add(route.idx());
+            String kind = switch (route.kind()) {
+                case ENTRY -> top.entry().kind().label();
+                case NO_CALLER -> "呼び出し元が見つからない";
+                case DEPTH -> "深さの上限（" + Impact.MAX_DEPTH + "）";
+            };
+            csvRow(sb, List.of(kind, top.entry() == null ? "" : top.entry().label(), top.displayName(),
+                    top.relativePath(), Integer.toString(top.line()), s.type(), s.fullId(), s.relativePath(),
+                    Integer.toString(s.startLine()), routeText(g, route.path(), route.via(), s.fullId())));
+        }
+        // 経路が無い文。呼び出し元はあっても、メソッドの外からの呼び出しだけのときや、上限でたどるのをやめたときは分けて書く
+        for (Impact.StatementImpact si : r.statements()) {
+            if (!withRoute.contains(si.idx())) {
+                SqlStatement s = list.get(si.idx());
+                csvRow(sb, List.of(si.starts().isEmpty() ? "呼び出し元が見つからない文" : "入口までたどれなかった文", "", "",
+                        "", "", s.type(), s.fullId(), s.relativePath(), Integer.toString(s.startLine()), s.fullId()));
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 「A → B → 文」の形の経路。実装が複数あって、実際にその先のメソッドを呼ぶとは限らない呼び出しは
+     * 「→（実装 2 個）」と書く。via（resultMap のネストした select でこの文を実行する文）があれば、
+     * 「A → B → via（resultMap） → 文」と書く
+     */
+    static String routeText(CallGraph g, List<Integer> path, String via, String statement) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < path.size(); i++) {
+            if (i > 0) {
+                int alternatives = 0;
+                for (CallGraph.CallSite c : g.callersOf(path.get(i))) {
+                    if (c.from() == path.get(i - 1)) {
+                        alternatives = Math.max(alternatives, c.alternatives());
+                    }
+                }
+                sb.append(alternatives >= 2 ? " →（実装 " + alternatives + " 個） " : " → ");
+            }
+            sb.append(g.method(path.get(i)).displayName());
+        }
+        if (!via.isEmpty()) {
+            sb.append(" → ").append(via).append("（resultMap）");
+        }
+        return sb.append(" → ").append(statement).toString();
+    }
+
     private static Map<String, Object> textWithRanges(String text, SearchQuery query) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("text", text);
@@ -780,6 +1006,10 @@ final class WebServer {
     }
 
     private void open(HttpExchange ex, Map<String, String> params) throws IOException {
+        if (params.containsKey("method")) {
+            openMethod(ex, params);
+            return;
+        }
         SqlStatement s = statementOf(ex, params);
         if (s == null) {
             return;
@@ -796,6 +1026,32 @@ final class WebServer {
             file = s.callers().get(caller).file();
             line = s.callers().get(caller).line();
         }
+        openInEditor(ex, file, line);
+    }
+
+    /**
+     * 影響範囲に出したメソッドのファイルを開く。line を渡すと、メソッドの宣言の行の代わりに、その行を開く。
+     * 開けるのは、呼び出しの木を作った世代のメソッドのファイルだけ。
+     */
+    private void openMethod(HttpExchange ex, Map<String, String> params) throws IOException {
+        AppState.Snapshot snap = state.snapshot();
+        GraphCache c = graphCache;
+        long gen = parseLong(params.get("gen"), -1);
+        if (snap == null || gen != snap.generation() || c == null || c.generation() != gen) {
+            sendJson(ex, 409, Map.of("error", "stale"));
+            return;
+        }
+        int id = (int) parseLong(params.get("method"), -1);
+        if (id < 0 || id >= c.graph().size()) {
+            sendJson(ex, 404, Map.of("error", "メソッドが見つかりません。"));
+            return;
+        }
+        CallGraph.Method m = c.graph().method(id);
+        int line = (int) parseLong(params.get("line"), m.line());
+        openInEditor(ex, m.file(), line > 0 ? line : m.line());
+    }
+
+    private void openInEditor(HttpExchange ex, Path file, int line) throws IOException {
         String template = settings.editorCommand();
         try {
             if (template.isBlank()) {
@@ -848,6 +1104,10 @@ final class WebServer {
             return;
         }
         String kind = params.getOrDefault("kind", "statements");
+        if (kind.equals("impact")) {
+            sendText(ex, 200, "text/csv; charset=utf-8", impactCsv(snap, query));
+            return;
+        }
         if (kind.equals("tables") || kind.equals("columns")) {
             sendText(ex, 200, "text/csv; charset=utf-8", kind.equals("tables")
                     ? tablesCsv(params) : columnsCsv(params));

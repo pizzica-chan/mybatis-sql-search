@@ -27,6 +27,7 @@ import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
 import mybatissqlsearch.model.SqlStatement;
+import mybatissqlsearch.model.XmlBean;
 import mybatissqlsearch.sql.SqlAnalyzer;
 import mybatissqlsearch.xml.XNode;
 import mybatissqlsearch.xml.XmlLoader;
@@ -76,13 +77,14 @@ public final class MapperScanner {
 
         ConfigProperties config = new ConfigProperties(root, files.properties(), warnings::add);
         List<Mapper> mappers = new ArrayList<>();
+        List<XmlBean> xmlBeans = new ArrayList<>();
         int count = 0;
         for (Path file : files.xml()) {
             count++;
             if (count % 20 == 0 || count == files.xml().size()) {
                 report.accept("XML を読み込み中: " + count + " / " + files.xml().size());
             }
-            Mapper mapper = readXml(root, file, config, warnings);
+            Mapper mapper = readXml(root, file, config, warnings, xmlBeans);
             if (mapper != null) {
                 mappers.add(mapper);
             }
@@ -106,26 +108,31 @@ public final class MapperScanner {
 
         report.accept("呼び出し元を探し中");
         List<String[]> ids = resolved.stream().map(r -> new String[] {r.namespace(), r.id()}).toList();
-        Map<String, List<Caller>> callers = new CallerFinder(sources, ids).find(files.java(), n -> report.accept(
+        Map<String, List<Caller>> found = new CallerFinder(sources, ids).find(files.java(), n -> report.accept(
                 "呼び出し元を探し中: " + n + " / " + files.java().size()));
+        // resultMap のネストした select で実行する文には、それを実行する文の呼び出し元を足す
+        List<NestedSelects.Xml> xmls = mappers.stream()
+                .map(m -> new NestedSelects.Xml(m.file(), m.relativePath(), m.namespace(), m.root(), m.lines())).toList();
+        NestedSelects.Result nested = NestedSelects.addCallers(xmls, resolved, found, warnings);
 
         warnDuplicates(resolved, warnings);
 
         report.accept("SQL を構文解析中: " + resolved.size() + " 件");
         List<SqlStatement> statements = resolved.parallelStream()
-                .map(r -> analyze(r, callers.getOrDefault(qualify(r.namespace(), r.id()), List.of())))
+                .map(r -> analyze(r, nested.callers().getOrDefault(qualify(r.namespace(), r.id()), List.of()),
+                        nested.runBy().getOrDefault(qualify(r.namespace(), r.id()), List.of())))
                 .toList();
 
         report.accept("読み込み完了");
         return new LoadResult(root, statements, mappers.size(), javaReader.mapperFileCount(),
-                new ArrayList<>(warnings));
+                new ArrayList<>(warnings), List.copyOf(files.java()), List.copyOf(xmlBeans));
     }
 
     private static String qualify(String namespace, String id) {
         return namespace == null || namespace.isEmpty() ? id : namespace + "." + id;
     }
 
-    private static SqlStatement analyze(ResolvedStatement r, List<Caller> callers) {
+    private static SqlStatement analyze(ResolvedStatement r, List<Caller> callers, List<String> runBy) {
         SqlResolver.Resolved sql = r.resolved();
         SqlAnalysis analysis;
         try {
@@ -136,11 +143,13 @@ public final class MapperScanner {
         }
         return new SqlStatement(r.file(), r.relativePath(), r.namespace(), r.id(), r.type(), r.databaseId(),
                 r.source(), r.startLine(), r.endLine(), sql.annotated(), sql.plain(),
-                SqlText.collapse(sql.plain()), r.raw(), List.copyOf(r.notes()), analysis, List.copyOf(callers));
+                SqlText.collapse(sql.plain()), r.raw(), List.copyOf(r.notes()), analysis, List.copyOf(callers),
+                List.copyOf(runBy));
     }
 
     /** mapper XML なら読み込んで返す。mybatis-config.xml なら properties を読んで null を返す。 */
-    private static Mapper readXml(Path root, Path file, ConfigProperties config, List<String> warnings) {
+    private static Mapper readXml(Path root, Path file, ConfigProperties config, List<String> warnings,
+                                  List<XmlBean> xmlBeans) {
         String relative = root.relativize(file).toString();
         byte[] bytes;
         try {
@@ -153,6 +162,9 @@ public final class MapperScanner {
         boolean isMapper = MAPPER_ROOT.matcher(text).find();
         boolean isConfig = CONFIG_ROOT.matcher(text).find();
         if (!isMapper && !isConfig) {
+            if (SpringXmlBeans.BEANS_ROOT.matcher(text).find()) {
+                xmlBeans.addAll(SpringXmlBeans.read(bytes));
+            }
             return null;
         }
         XNode node;

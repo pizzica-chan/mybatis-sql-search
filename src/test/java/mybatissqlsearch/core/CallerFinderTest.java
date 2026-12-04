@@ -42,6 +42,214 @@ class CallerFinderTest {
     }
 
     @Test
+    void nestedSelectsAddTheCallersOfTheStatementsThatRunThem() throws Exception {
+        write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
+                + "<resultMap id=\"base\" type=\"map\">"
+                + "<association property=\"dept\" column=\"dept_id\" select=\"b.DeptMapper.findDept\"/></resultMap>"
+                + "<resultMap id=\"full\" type=\"map\" extends=\"base\">"
+                + "<collection property=\"orders\" resultMap=\"orderMap\"/></resultMap>"
+                + "<resultMap id=\"orderMap\" type=\"map\">"
+                + "<discriminator javaType=\"int\" column=\"kind\"><case value=\"1\" resultType=\"map\">"
+                + "<association property=\"x\" select=\"findExtra\"/></case></discriminator></resultMap>"
+                + "<select id=\"findFull\" resultMap=\"full\">SELECT * FROM users</select>"
+                + "<select id=\"findExtra\">SELECT * FROM extras</select>"
+                + "<select id=\"broken\" resultMap=\"bad\">SELECT * FROM users</select>"
+                + "<resultMap id=\"bad\" type=\"map\"><association property=\"y\" select=\"missing\"/></resultMap>"
+                + "</mapper>");
+        write("b/DeptMapper.xml", HEAD + "<mapper namespace=\"b.DeptMapper\">"
+                + "<select id=\"findDept\">SELECT * FROM depts</select></mapper>");
+        write("a/OrderMapper.java", """
+                package a;
+
+                import org.apache.ibatis.annotations.Many;
+                import org.apache.ibatis.annotations.Result;
+                import org.apache.ibatis.annotations.Results;
+                import org.apache.ibatis.annotations.Select;
+
+                public interface OrderMapper {
+                    @Select("SELECT * FROM orders")
+                    @Results({@Result(property = "users", column = "id", many = @Many(select = "a.UserMapper.findFull"))})
+                    Object findOrders();
+                }
+                """);
+        write("a/UserService.java", """
+                package a;
+
+                class UserService {
+                    private UserMapper userMapper;
+                    private OrderMapper orderMapper;
+
+                    Object full() {
+                        return userMapper.findFull();
+                    }
+
+                    Object orders() {
+                        return orderMapper.findOrders();
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        // extends した resultMap、resultMap 属性で入れ子にした resultMap、discriminator の case の中の select をたどる。
+        // OrderMapper.findOrders の @Many が UserMapper.findFull を、findFull が findDept と findExtra を実行する
+        List<String> dept = get(r, "b.DeptMapper.findDept").callers().stream()
+                .map(c -> c.method() + " via " + c.via()).toList();
+        assertEquals(List.of("UserService.full via a.UserMapper.findFull", "UserService.orders via a.OrderMapper.findOrders"),
+                dept);
+        assertEquals(2, get(r, "a.UserMapper.findExtra").callers().size());
+        assertEquals(List.of("UserService.full via ", "UserService.orders via a.OrderMapper.findOrders"),
+                get(r, "a.UserMapper.findFull").callers().stream().map(c -> c.method() + " via " + c.via()).toList());
+        assertTrue(r.warnings().stream().anyMatch(w -> w.contains("resultMap の select に書いた文が見つかりません: a.UserMapper.missing")),
+                r.warnings().toString());
+    }
+
+    @Test
+    void nestedSelectsInConstructorsAndNamedAnnotationResultMaps() throws Exception {
+        write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
+                + "<resultMap id=\"ctor\" type=\"map\"><constructor>"
+                + "<idArg column=\"id\" javaType=\"int\"/>"
+                + "<arg column=\"dept_id\" javaType=\"map\" select=\"findDept\"/></constructor></resultMap>"
+                + "<select id=\"findWithDept\" resultMap=\"ctor\">SELECT * FROM users</select>"
+                + "<select id=\"findDept\">SELECT * FROM depts</select>"
+                + "<select id=\"findTag\">SELECT * FROM tags</select>"
+                + "<select id=\"findNote\">SELECT * FROM notes</select>"
+                + "<select id=\"findMemo\">SELECT * FROM memos</select>"
+                + "</mapper>");
+        write("a/ItemMapper.java", """
+                package a;
+
+                import org.apache.ibatis.annotations.*;
+
+                public interface ItemMapper {
+                    @Select("SELECT * FROM items WHERE id = #{id}")
+                    @Results(id = "itemMap", value = {
+                        @Result(property = "tag", column = "tag_id", one = @One(select = "a.UserMapper.findTag"))})
+                    Object findItem(int id);
+
+                    @Select("SELECT * FROM items")
+                    @ResultMap("itemMap")
+                    Object findItems();
+
+                    @Select("SELECT * FROM items")
+                    @ConstructorArgs({@Arg(column = "note_id", javaType = Object.class, select = "a.UserMapper.findNote")})
+                    Object findWithNote();
+
+                    @Select("SELECT * FROM items")
+                    @Results(value = {@Result(property = "m", column = "memo_id", one = @One(select = "a.UserMapper.findMemo"))},
+                        id = "lateMap")
+                    Object findLate();
+
+                    @Select("SELECT * FROM items")
+                    @ResultMap("lateMap")
+                    Object findLates();
+
+                    @Select("SELECT * FROM items")
+                    @Results({@Result(property = "users", column = "id", many = @Many(resultMap = "a.UserMapper.ctor"))})
+                    Object findWithUsers();
+                }
+                """);
+        write("a/ItemService.java", """
+                package a;
+
+                class ItemService {
+                    private UserMapper userMapper;
+                    private ItemMapper itemMapper;
+
+                    void run() {
+                        userMapper.findWithDept();
+                        itemMapper.findItems();
+                        itemMapper.findWithNote();
+                        itemMapper.findLates();
+                        itemMapper.findWithUsers();
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        // constructor の arg に書いた select と、@ConstructorArgs の @Arg に書いた select
+        // @Many(resultMap = ...) で使う resultMap の中の select も実行する
+        assertEquals(List.of("a/ItemService.java:8 ItemService.run", "a/ItemService.java:12 ItemService.run"),
+                where(get(r, "a.UserMapper.findDept")));
+        assertEquals(List.of("a/ItemService.java:10 ItemService.run"), where(get(r, "a.UserMapper.findNote")));
+        // @Results(id = ...) で名前を付けた resultMap を、ほかのメソッドの @ResultMap から使う
+        assertEquals(List.of("a/ItemService.java:9 ItemService.run"), where(get(r, "a.UserMapper.findTag")));
+        // id を value のあとに書いた @Results
+        assertEquals(List.of("a/ItemService.java:11 ItemService.run"), where(get(r, "a.UserMapper.findMemo")));
+    }
+
+    @Test
+    void genericGettersOfTheSameClassUseTheClassArgument() throws Exception {
+        write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
+                + "<select id=\"findById\">SELECT * FROM users WHERE id = #{id}</select></mapper>");
+        write("a/BaseDao.java", """
+                package a;
+
+                class BaseDao {
+                    private Object session;
+
+                    void find() {
+                        getMapper(UserMapper.class).findById(1);
+                    }
+
+                    <T> T getMapper(Class<T> type) {
+                        return null;
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        assertEquals(List.of("a/BaseDao.java:7 BaseDao.find"), where(get(r, "a.UserMapper.findById")));
+    }
+
+    @Test
+    void findsCallsFromLambdaParametersWithoutTypes() throws Exception {
+        write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
+                + "<select id=\"findById\">SELECT * FROM users WHERE id = #{id}</select></mapper>");
+        write("a/Shards.java", """
+                package a;
+
+                import java.util.List;
+
+                class Shards {
+                    private List<UserMapper> mappers;
+
+                    void each() {
+                        mappers.forEach(m -> m.findById(1));
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        assertEquals(List.of("a/Shards.java:9 Shards.each"), where(get(r, "a.UserMapper.findById")));
+    }
+
+    @Test
+    void findsCallsOnMappersReturnedByMethodsOfTheSameClass() throws Exception {
+        write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
+                + "<select id=\"findById\">SELECT * FROM users WHERE id = #{id}</select></mapper>");
+        write("a/UserDao.java", """
+                package a;
+
+                class UserDao {
+                    private Object session;
+
+                    void find() {
+                        getMapper().findById(1);
+                        this.getMapper().findById(2);
+                        getMapper(1).findById(3);
+                    }
+
+                    private UserMapper getMapper() {
+                        return null;
+                    }
+
+                    private Other getMapper(int n) {
+                        return null;
+                    }
+                }
+                """);
+        LoadResult r = MapperScanner.load(dir, null);
+        assertEquals(List.of("a/UserDao.java:7 UserDao.find", "a/UserDao.java:8 UserDao.find"),
+                where(get(r, "a.UserMapper.findById")));
+    }
+
+    @Test
     void findsCallsThroughMapperTypesAndStatementIds() throws Exception {
         write("a/UserMapper.xml", HEAD + "<mapper namespace=\"a.UserMapper\">"
                 + "<select id=\"findById\">SELECT * FROM users WHERE id = #{id}</select>"

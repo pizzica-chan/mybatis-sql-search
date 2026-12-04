@@ -11,7 +11,7 @@
 - 列ごとに、その列を WHERE・JOIN・SELECT などのどこで使う文が何件あるかを表にする
 - `update:users` や `cond:users.email` のような条件で、構文解析の結果から文を絞り込む。条件は画面で選んで作ることもできる
 - 元の XML や Java の記述を、ファイルの行番号付きで表示する。文のあるファイルを左端に一覧にし、ファイルの全体も表示する
-- 文を呼び出している Java のコードを探し、呼び出しの見つからない文を絞り込む
+- 文を呼び出している Java のコードを探し、呼び出しの見つからない文を絞り込む。呼び出し元を API やスケジュールなどの入口までさかのぼり、影響範囲を表示する
 - 検索結果、CRUD 表、列の使われ方の表を CSV に出力する（Excel で開ける UTF-8）
 
 ## 対応する MyBatis の書き方
@@ -154,7 +154,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 ### CSV に出力
 
-「CSV に出力」は表示している一覧に合わせて出力します。文の一覧では検索に一致した文を、一覧の並び順で出力します。CRUD 表と列の使われ方の表では、表の上の欄での絞り込みと、見出しで選んだ並び順のまま、表の行をすべて出力します。
+「CSV に出力」は表示している一覧に合わせて出力します。文の一覧では検索に一致した文を、一覧の並び順で出力します。CRUD 表と列の使われ方の表では、表の上の欄での絞り込みと、見出しで選んだ並び順のまま、表の行をすべて出力します。影響範囲では入口から文までの呼び出しの経路ごとに 1 行を出力します。
 
 `=`、`+`、`-`、`@` で始まる値は Excel で開いたときに数式として扱われないように、先頭に `'` を付けます。
 
@@ -164,10 +164,46 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 見つけるのは、次の 2 つの書き方です。
 
-- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出しとメソッド参照（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`、`ids.stream().map(userMapper::findById)`）
+- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出しとメソッド参照（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`、`ids.stream().map(userMapper::findById)`）。同じクラスのメソッドが返す mapper からの呼び出し（`getUserMapper().findById(id)`）も含む
 - SqlSession のメソッドに文の id を文字列で渡す呼び出し（`session.selectList("com.example.UserMapper.findAll")`）
 
-型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。親クラスで宣言したフィールドは `userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
+型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。型を書かないラムダの引数は、`mappers.forEach(m -> m.findById(1))` の `List<UserMapper> mappers` のように、変数の型引数の型にします。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。親クラスで宣言したフィールドは親クラスの宣言から型を決めます。親クラスが読み込んだフォルダの外にあるときは、`userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
+
+resultMap に書いたネストした select（`<association select="...">`、`<collection select="...">`、`<discriminator>` の `<case select="...">`、`<constructor>` の `<arg select="...">`、Java の `@One(select = ...)`、`@Many(select = ...)`、`@Arg(select = ...)`）で実行する文には、その resultMap を使う文の呼び出し元も表示します。`extends` で継承した resultMap と、`<association resultMap="...">` や Java の `@Many(resultMap = ...)` のように入れ子にした resultMap の中の select も読みます。resultMap を使う文とは、`resultMap` 属性か Java の `@ResultMap` でその resultMap を指定した文のことです（Java の `@Results(id = "...")` で名前を付けた resultMap を含む）。この呼び出し元には、コードが呼ぶ文を「UserMapper.findUserWithRoles（resultMap）」のような印で添えます。`called:no` の絞り込みでも、この呼び出し元を数えます。
+
+### 影響範囲
+
+一覧の上の「影響範囲」を押すと、検索に一致した文を呼び出している Java のメソッドから、呼び出し元を入口までさかのぼった結果を表示します。テーブルや列を変えるときに、影響する API や処理を調べるのに使います。たとえば検索欄に `update:users` と書くと、`users` を更新する文から、その文を使う API までの経路が分かります。
+
+- 入口は API（`@GetMapping` などを付けたメソッド。クラスの `@RequestMapping` のパスとつないで表示する）、定期実行（`@Scheduled`）、イベント（`@EventListener`、`@KafkaListener` など）、`main`、テスト（`@Test` など）。テストは「テストも入口にする」を選んだときだけ表示する
+- 入口を開くと、入口から文までの呼び出しの経路を表示する。経路は文ごとにいちばん短いものを 1 つ表示する。メソッドを押すとそのファイルを開き、文を押すとその文を右に表示する
+- 「呼び出し元が見つからないメソッド」には、さかのぼった先で呼び出し元が見つからないメソッドを表示する。JSP やほかのモジュールから呼ぶメソッド、リフレクションで呼ぶメソッドなどがここに入る
+- 「文から呼び出し元へ」では文から 1 段ずつ呼び出し元を開いてたどれる
+- 「Markdown をコピー」を押すと、入口と経路を Markdown でコピーする。Issue やレビューのコメントに貼れる
+
+呼び出し先は「呼び出し元」と同じく、型を厳密には調べず、変数を宣言した型の名前と import から決めます。そのうえで、次のようにたどります。
+
+- インターフェースや親クラスの型の変数からの呼び出しを、実装したクラスや子クラスのメソッドの呼び出しにも数える（`UserService` の変数から `UserServiceImpl` のメソッドへ）。子クラスが親クラスから受け継いだメソッドも数える（`class ItemService extends AbstractCrudService implements CrudService` なら、`CrudService` の変数から `AbstractCrudService` のメソッドへ）。Java と同じく、親クラスのメソッドはインターフェースの default メソッドより先に動き、default メソッドが複数あるときは、ほかの候補のインターフェースを継承した、より具体的なインターフェースのものが動くものとする
+- 親クラスで宣言したフィールドの型と、親クラスのメソッドもたどる
+- Spring が Bean を入れるフィールドからの呼び出しは、Spring と同じ順に Bean を選び、その Bean のクラスで動くメソッドだけを呼ぶものとして数える。Bean を入れるフィールドとして見るのは、`@Autowired`、`@Inject`、`@Resource` を付けたフィールドと、Bean のクラスの、static でなく初期値を書いていないフィールド（コンストラクターで受け取るフィールドなど）。コンストラクターの引数を `this.target = mailNotifier;` のように別の名前のフィールドに入れるときは、引数に付けた `@Qualifier` と引数の名前を、そのフィールドの Bean を選ぶのに使う。`@Autowired` などを付けた setter で受け取るフィールドも同じに扱う。Bean ではないクラスのフィールドには、Bean ではない実装も入りうるので、すべての実装を数える
+- Bean を選ぶ順は `@Qualifier`、`@Named`、`@Resource` に書いた名前、型の Bean が 1 つだけのときのその Bean、`@Primary` の Bean、フィールドの名前と同じ名前の Bean。名前を書かない `@Resource` はフィールドの名前と同じ名前の Bean を選び、その名前の Bean が無ければ型で選ぶ。Bean として見るのは、次のクラス。型の Bean が 1 つも見つからないときは、すべての実装を数える
+  - `@Service` や `@Component` などを付けたクラスと、それらを付けたアノテーション（`@Service` を付けた `@UseCase` など）を付けたクラス
+  - `@Bean` のメソッドが返すクラス（戻り値の型と、`return` で返す `new` のクラス）。`@Bean` のメソッドに付けた `@Primary` と `@Qualifier` も読む
+  - Spring の XML の設定ファイル（ルート要素が `<beans>` のファイル）の `<bean class="...">` で登録したクラス。`<property name="printer" ref="inkPrinter"/>` で入れる Bean は、そのプロパティの setter が値を入れるフィールドの `@Qualifier` と同じに扱う
+- `NotifyService s = new SmsNotifyService()` のように、`new` で作ったクラスが分かる変数からの呼び出しは、宣言の型ではなくそのクラスのメソッドの呼び出しにする。ただし、あとで別のものを代入する変数は宣言の型にする。フィールドで `new` のクラスを使うのは、final か、private でクラスの中で代入しないフィールドだけ
+- `new` で作った Runnable、Callable、Thread、TimerTask のクラスは、作った場所から `run()` や `call()` を呼ぶものとする（`executor.execute(new ExportTask())` など）。Spring の `TransactionCallback` と `TransactionCallbackWithoutResult` のクラスも、作った場所から `doInTransaction(...)` や `doInTransactionWithoutResult(...)` を呼ぶものとする
+- メソッドの戻り値からの呼び出し（`getService().find()`、`UserDao.getInstance().find()`、`dao().repo().load()`）は、呼んだメソッドを宣言した戻り値の型で呼び出し先を決める。戻り値の型がフォルダの外の型や型引数（`T`）のときはたどらない
+- resultMap のネストした select で実行する文は、その resultMap を使う文と同じ経路でたどり、経路に「UserMapper.findUserWithRoles（resultMap）」のような印を付ける。Markdown と CSV の経路では文の手前に「→ コードが呼ぶ文の id（resultMap）」を書く
+- `publishEvent(new OrderCreated())` のように発行したイベントは、そのクラスか親クラスを受け取るメソッド（`@EventListener`、`@TransactionalEventListener`、`ApplicationListener` の `onApplicationEvent`）を、発行した場所から呼ぶものとする。イベントを受け取るメソッドは入口としても表示する。イベントのクラスがフォルダの中に無いときと、変数の型からイベントのクラスが分からないときは、受け取るメソッドを呼ぶものとはしない
+- インターフェースや親クラスの型からの呼び出しのうち、実際に動くメソッドの候補が 2 個以上あるものには「実装 2 個」のような印を付ける。印の付いた呼び出しは、そのメソッドを呼ぶとは限らない。Markdown と CSV の経路には「→（実装 2 個）」と書く
+- ラムダや無名クラスの中の呼び出しは、それを書いたメソッドからの呼び出しにする。型を書かないラムダの引数は、`notifiers.forEach(n -> n.send())` の `List<NotifyService> notifiers` のように、変数の型引数から型を決める（`stream()` や `filter(...)` をつないだ式と、Map の `forEach((k, v) -> ...)`、`values()`、`keySet()` を含む）。型が分からない引数からの呼び出しはたどらない
+- `new` で書いたコンストラクターの呼び出しと、`this(...)`、`super(...)` もたどる。`super.find()` は親クラスのメソッドだけを呼ぶものとして数える
+- インターフェースのメソッドに付けたマッピング（OpenAPI Generator で作るインターフェースなど）は、実装したメソッドの入口にする。`@FeignClient` を付けたインターフェースのマッピングは入口にしない
+- API のパスの先頭にはメソッドを動かすコントローラーの `@RequestMapping` のパスを付ける。共通のコントローラーの抽象クラスに書いたマッピングは、それを継承したコントローラーごとのパスを並べる（`GET /items/{id}, /orders/{id}`）
+- 呼び出し先のメソッドは名前と引数の数で決める。引数の数が同じオーバーロードは区別しない
+- フィールドの初期値や初期化ブロックの中の呼び出し、AOP の設定で差し替えた実装、親クラスの型引数で型が決まるフィールド（`class BaseService<M> { protected M mapper; }`）からの呼び出しはたどらない。`@Profile` や `@Conditional` で切り替える Bean はどれも Bean として数える。型引数（`Repository<User>` と `Repository<Order>`）では Bean を区別しない
+
+はじめて影響範囲を表示するときに、読み込んだフォルダの Java のソースをすべて解析します。Java のファイルが 3,600 個のプロジェクトで試したときは、5 秒ほどかかりました。調べる文はファイルの順に 500 件までです。さかのぼる深さは 15 段までで、1 つの文からたどるメソッドは 3,000 個までです。
 
 ### 条件を組み立てる
 
@@ -187,7 +223,8 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 - ファイルを押すと、右にファイルの全体を表示し、ファイルの中の検索に一致した最初の文を選ぶ
 - フォルダを押すたびに、開いた状態と閉じた状態が切り替わる。中のファイルが無く、フォルダが 1 つだけのフォルダは、`com/example` のように 1 行にまとめる
 - 行にマウスを乗せると出る「絞り込む」を押すと、そのファイルか、そのフォルダの下のファイルの文だけを一覧に出す（`file:` の条件を検索欄に足す）
-- 上の入力欄にファイル名の一部を入れると、名前で絞り込む
+- 上の入力欄にファイル名の一部を入れると、名前で絞り込む。絞り込んでいるあいだは、フォルダをすべて開いて表示し、開け閉めはできない
+- キーボードでは ↑ ↓ で行を移り、→ ← でフォルダを開け閉めし、Enter でファイルの全体を表示する
 
 ### 詳細の表示と操作
 
@@ -225,7 +262,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 ### 警告
 
-読み込めなかったファイル、参照先が見つからない include、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE の無い mapper XML など）、意図した SQL にならない書き方（`<where>` の中で `1AND` のように語がつながるところ、取り除かれない `AND(` など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
+読み込めなかったファイル、参照先が見つからない include、resultMap の `select` に書いた文が見つからないもの、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE の無い mapper XML など）、意図した SQL にならない書き方（`<where>` の中で `1AND` のように語がつながるところ、取り除かれない `AND(` など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
 
 ## コマンドラインで使う
 

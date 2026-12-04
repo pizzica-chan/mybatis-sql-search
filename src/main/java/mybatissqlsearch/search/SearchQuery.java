@@ -174,7 +174,7 @@ public final class SearchQuery {
         for (String v : value.split("\\|")) {
             if (!v.isBlank()) {
                 values.add(v.trim());
-                patterns.add(globToPattern(normalizeName(v.trim())));
+                patterns.add(globToPattern(kind.equals("file") ? filePath(v.trim()) : normalizeName(v.trim())));
             }
         }
         if (values.isEmpty()) {
@@ -223,12 +223,12 @@ public final class SearchQuery {
         return Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
-    /** テーブル名を比べる形にする。引用符を外して小文字にする。 */
     /** ファイルの条件で比べるパス。区切りを / にそろえ、大文字と小文字を区別しない。 */
     static String filePath(String path) {
         return path.replace('\\', '/').toLowerCase(Locale.ROOT);
     }
 
+    /** テーブル名を比べる形にする。引用符を外して小文字にする。 */
     public static String normalizeName(String name) {
         return name == null ? "" : name.replace("`", "").replace("\"", "").replace("[", "").replace("]", "")
                 .toLowerCase(Locale.ROOT);
@@ -339,10 +339,10 @@ public final class SearchQuery {
             }
             case "file" -> {
                 String path = filePath(s.relativePath());
-                for (String value : f.values()) {
-                    String v = filePath(value);
+                for (int i = 0; i < f.values().size(); i++) {
+                    String v = filePath(f.values().get(i));
                     if (path.equals(v) || path.startsWith(v.endsWith("/") ? v : v + "/")
-                            || globToPattern(v).matcher(path).matches()) {
+                            || f.patterns().get(i).matcher(path).matches()) {
                         return true;
                     }
                 }

@@ -12,7 +12,7 @@ const ui = {
   selectedIdx: null,    // 選んだ文の番号（サーバー側の一覧での位置）
   detail: null,         // 選んだ文の詳細
   view: 'sql',          // sql | raw
-  listView: 'statements', // statements | tables | columns
+  listView: 'statements', // statements | tables | columns | impact
   marks: [],            // 詳細に表示した一致の要素（範囲ごとの先頭）
   markPos: -1,
   searchSeq: 0,
@@ -27,7 +27,7 @@ const ui = {
   appState: null,
 };
 const OPS = [['c', 'C', 'insert'], ['r', 'R', 'select'], ['u', 'U', 'update'], ['d', 'D', 'delete']];
-const LIST_VIEWS = ['statements', 'tables', 'columns'];
+const LIST_VIEWS = ['statements', 'tables', 'columns', 'impact'];
 // 列を書いた句: [サーバーの名前, 表示する名前, 絞り込みの条件の名前]
 const CLAUSES = [
   ['SELECT', 'SELECT', 'selcol'], ['JOIN', 'JOIN', 'join'], ['WHERE', 'WHERE', 'where'],
@@ -299,6 +299,7 @@ async function runSearch() {
     $('results').hidden = true;
     $('crud').hidden = true;
     $('colview').hidden = true;
+    $('impact').hidden = true;
     $('results-empty').replaceChildren(el('div', { text: '検索の条件を直すと、結果を表示します。' }));
     $('results-empty').hidden = false;
     $('result-summary').textContent = '';
@@ -318,6 +319,7 @@ async function runSearch() {
   loadFiles();
   if (ui.listView === 'tables') loadTables();
   if (ui.listView === 'columns') loadColumns();
+  if (ui.listView === 'impact') loadImpact();
 }
 
 // ---------------------------------------------------------------- テーブル（CRUD）の表
@@ -331,6 +333,7 @@ function setListView(view) {
   const statements = view === 'statements';
   $('crud').hidden = view !== 'tables' || !ui.generation;
   $('colview').hidden = view !== 'columns' || !ui.generation;
+  $('impact').hidden = view !== 'impact' || !ui.generation;
   $('sort-label').hidden = !statements;
   $('export-btn').title = EXPORT_TITLE[view];
   if (!statements) {
@@ -471,6 +474,298 @@ function renderColumns() {
   if (!rows.length) {
     $('colview-body').replaceChildren(el('tr', {}, el('td', { colspan: String(shown.length + 2), class: 'none', text: '列はありません。' })));
   }
+}
+
+// ---------------------------------------------------------------- 影響範囲
+
+// 経路の上の端の種類。入口の種類（サーバーの CallGraph.EntryKind）のあとに、入口でないものを並べる
+const IMPACT_GROUPS = [
+  ['HTTP', 'API'], ['SCHEDULED', '定期実行'], ['LISTENER', 'イベント'], ['MAIN', 'main'], ['TEST', 'テスト'],
+  ['NO_CALLER', '呼び出し元が見つからないメソッド'], ['DEPTH', '深さの上限でたどるのをやめたメソッド'],
+];
+let impactSeq = 0;
+
+async function loadImpact() {
+  if (!ui.generation) return;
+  const seq = ++impactSeq;
+  const body = $('impact-body');
+  if (!ui.impact || ui.impact.generation !== ui.generation) {
+    // はじめて調べるときは、Java のソースをすべて解析するので時間がかかる
+    body.replaceChildren(el('div', { class: 'impact-loading' }, el('div', { class: 'spinner' }),
+      el('div', { text: '呼び出し元をたどっています…' }),
+      el('div', { class: 'note', text: 'はじめて調べるときは、Java のソースをすべて解析するので、時間がかかります。' })));
+  } else {
+    $('impact-summary').textContent = '呼び出し元をたどっています…';
+  }
+  // Markdown に書く検索の条件。結果を待つあいだに検索欄を書き換えても、調べたときの条件を書く
+  const query = { q: $('q').value.trim(), types: searchParams().types };
+  let r;
+  try {
+    r = await api('impact', { ...searchParams(), gen: ui.generation });
+  } catch (e) {
+    if (seq !== impactSeq) return;
+    if (e.status === 409) {
+      const s = await refreshState();
+      ui.generation = s.generation || 0;
+      return runSearch();
+    }
+    ui.impact = null;
+    $('impact-summary').textContent = '';
+    body.replaceChildren(el('div', { class: 'code-msg', text: e.message }));
+    return;
+  }
+  if (seq !== impactSeq) return;
+  r.statementByIdx = new Map(r.statements.map((s) => [s.idx, s]));
+  ui.impact = r;
+  ui.impactQuery = query;
+  renderImpact();
+}
+
+/** 経路の上の端を、種類ごとにまとめる。テストを含めないときは、テストの入口を除く */
+function impactGroups(r) {
+  const withTests = $('impact-tests').checked;
+  const groups = new Map(IMPACT_GROUPS.map(([k]) => [k, []]));
+  for (const t of r.tops) {
+    const m = r.methods[t.method];
+    const kind = t.kind === 'ENTRY' ? m.entry.kind : t.kind;
+    if (kind === 'TEST' && !withTests) continue;
+    groups.get(kind).push(t);
+  }
+  return groups;
+}
+
+/**
+ * Java のコードに呼び出し元が見つからない文。呼び出し元があって経路が無い文（メソッドの外からの呼び出しだけの文や、
+ * 上限でたどるのをやめた文）は入れない
+ */
+function impactStatementsWithoutCallers(r) {
+  return r.statements.filter((s) => !s.callers.length);
+}
+
+function impactLimitNote(r) {
+  return `呼び出しが多いので、途中でたどるのをやめた経路があります（深さ ${r.maxDepth} 段、1 つの文からたどるメソッド `
+    + `${r.maxMethods.toLocaleString()} 個、経路 ${r.maxRoutes.toLocaleString()} 本まで）。`;
+}
+
+function renderImpact() {
+  const r = ui.impact;
+  if (!r) return;
+  $('impact').hidden = ui.listView !== 'impact';
+  const groups = impactGroups(r);
+  const tests = r.tops.filter((t) => t.kind === 'ENTRY' && r.methods[t.method].entry.kind === 'TEST').length;
+  const counts = IMPACT_GROUPS.filter(([k]) => k !== 'NO_CALLER' && k !== 'DEPTH' && groups.get(k).length)
+    .map(([k, label]) => `${label} ${groups.get(k).length}`);
+  const entries = counts.length ? counts.join('、') : 'なし';
+  const summary = $('impact-summary');
+  summary.replaceChildren(`一致した文 ${r.statementCount} 件から呼び出し元をさかのぼりました。入口: ${entries}`
+    + `。たどったメソッド: ${Object.keys(r.methods).length} 個`);
+  if (tests && !$('impact-tests').checked) summary.append(el('br'), `テストの入口 ${tests} 個は表示していません。`);
+  if (r.statementsTruncated) {
+    summary.append(el('br'), `文が多いので、ファイルの順に先頭の ${r.statements.length} 件だけを調べました。`);
+  }
+  if (r.truncated) summary.append(el('br'), impactLimitNote(r));
+
+  const body = [];
+  for (const [kind, label] of IMPACT_GROUPS) {
+    const tops = groups.get(kind);
+    if (!tops.length) continue;
+    body.push(el('h3', { class: 'imp-h', text: `${label}（${tops.length}）` }));
+    body.push(el('div', { class: 'imp-tops' }, ...tops.map((t) => impactTop(r, t))));
+  }
+  const orphans = impactStatementsWithoutCallers(r);
+  if (orphans.length) {
+    body.push(el('h3', { class: 'imp-h', text: `呼び出し元が見つからない文（${orphans.length}）` }));
+    body.push(el('ul', { class: 'imp-orphans' }, ...orphans.map((s) => el('li', {}, impactStatementButton(s)))));
+  }
+  body.push(el('h3', { class: 'imp-h', text: `文から呼び出し元へ（${r.statements.length}）` }));
+  body.push(el('p', { class: 'note', text: '文を開くと、文を呼び出しているメソッドを表示します。メソッドを開くと、その呼び出し元を表示します。' }));
+  body.push(el('div', { class: 'imp-tree' }, ...r.statements.map((s) => impactStatementTree(r, s))));
+  if (!r.statements.length) body.push(el('p', { class: 'none', text: '検索に一致した文がありません。' }));
+  $('impact-body').replaceChildren(...body);
+}
+
+/**
+ * caller から callee への呼び出しで、実際に動くメソッドの候補の数。インターフェースや親クラスの型からの呼び出しで、
+ * 実装が 2 個以上あれば、callee を呼ぶとは限らない
+ */
+function impactAlternatives(r, caller, callee) {
+  let n = 0;
+  for (const c of (r.methods[callee] && r.methods[callee].callers) || []) {
+    if (c.method === caller) n = Math.max(n, c.alternatives || 0);
+  }
+  return n;
+}
+
+const IMPACT_MULTI_TIP = 'インターフェースや親クラスの型からの呼び出しです。実装が複数あるので、実際にこのメソッドを呼ぶとは限りません。';
+
+function impactMultiBadge(n) {
+  return n >= 2 ? el('span', { class: 'imp-multi', text: `実装 ${n} 個`, 'data-tip': IMPACT_MULTI_TIP }) : null;
+}
+
+/**
+ * 「A → B → 文」の形の経路の文字列。実装が複数ある呼び出しは「→（実装 2 個）」と書く。
+ * via（resultMap のネストした select でこの文を実行する文）があれば「A → B → via（resultMap） → 文」と書く
+ */
+function impactRouteText(r, path, statement, via) {
+  let text = '';
+  path.forEach((id, i) => {
+    if (i > 0) {
+      const n = impactAlternatives(r, path[i - 1], id);
+      text += n >= 2 ? ` →（実装 ${n} 個） ` : ' → ';
+    }
+    text += r.methods[id].name;
+  });
+  if (via) text += ` → ${via}（resultMap）`;
+  return `${text} → ${statement}`;
+}
+
+/** 経路の上の端の 1 行。開くと、そこから文までの経路を表示する */
+function impactTop(r, t) {
+  const m = r.methods[t.method];
+  const statements = new Set(t.routes.map((route) => route.idx));
+  const head = m.entry
+    ? [el('span', { class: 'imp-kind', text: m.entry.kindLabel }), el('span', { class: 'imp-label mono', text: m.entry.label })]
+    : [];
+  return el('details', { class: 'imp-top' },
+    el('summary', {},
+      ...head,
+      impactMethodButton(m),
+      el('span', { class: 'imp-count', text: `文 ${statements.size} 件` })),
+    el('ul', { class: 'imp-routes' }, ...t.routes.map((route) => {
+      const s = r.statementByIdx.get(route.idx);
+      const parts = [];
+      route.path.forEach((id, i) => {
+        if (i > 0) {
+          parts.push(el('span', { class: 'imp-arrow', text: '→' }));
+          const multi = impactMultiBadge(impactAlternatives(r, route.path[i - 1], id));
+          if (multi) parts.push(multi);
+        }
+        parts.push(impactMethodButton(r.methods[id]));
+      });
+      if (route.via) parts.push(el('span', { class: 'imp-arrow', text: '→' }), impactViaBadge(route.via));
+      parts.push(el('span', { class: 'imp-arrow', text: '→' }), impactStatementButton(s));
+      return el('li', {}, ...parts);
+    })));
+}
+
+const IMPACT_VIA_TIP = 'コードが呼ぶのはこの文です。この文の resultMap に書いたネストした select'
+  + '（<association select="..."> など）で、右の文も実行します。';
+
+/** resultMap のネストした select で文を実行する文の印 */
+function impactViaBadge(via) {
+  return el('span', { class: 'imp-via mono', text: `${shortStatementId(via)}（resultMap）`, 'data-tip': `${via}\n${IMPACT_VIA_TIP}` });
+}
+
+function impactMethodButton(m, line) {
+  return el('button', {
+    type: 'button', class: 'imp-method mono', text: m.name,
+    'data-tip': `${m.type}\n${m.file}:${line || m.line}\n押すと、このファイルを開きます（設定でエディタのコマンドを指定していれば、この行を開きます）。`,
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); openMethod(m.id, line); },
+  });
+}
+
+/** 文の名前を、namespace の最後の部分と id にする（com.example.UserMapper.findById → UserMapper.findById） */
+function shortStatementId(fullId) {
+  const parts = fullId.split('.');
+  return parts.length > 2 ? parts.slice(-2).join('.') : fullId;
+}
+
+function impactStatementButton(s) {
+  return el('button', {
+    type: 'button', class: 'imp-stmt',
+    'data-tip': `${s.fullId}\n${s.file}:${s.line}\n押すと、この文を右に表示します。`,
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); select(s.idx); },
+  }, el('span', { class: 'badge t-' + s.type, text: s.type }), el('span', { class: 'mono', text: ' ' + shortStatementId(s.fullId) }));
+}
+
+/** 文から呼び出し元をさかのぼる木。開いたときに、1 段ずつ作る */
+function impactStatementTree(r, s) {
+  const node = el('details', { class: 'imp-node' },
+    el('summary', {}, impactStatementButton(s),
+      el('span', { class: 'imp-count', text: s.callers.length ? `呼び出し元 ${s.callers.length}` : '呼び出し元なし' })));
+  node.addEventListener('toggle', () => {
+    if (!node.open || node.dataset.filled) return;
+    node.dataset.filled = '1';
+    const list = el('ul', { class: 'imp-children' });
+    for (const c of s.callers) {
+      if (c.method < 0) {
+        list.append(el('li', { class: 'imp-leaf', text: `${c.file}:${c.line}（メソッドの外）` }));
+      } else {
+        list.append(el('li', {}, impactMethodTree(r, c.method, c.line, new Set()), c.via ? impactViaBadge(c.via) : null));
+      }
+    }
+    if (!s.callers.length) list.append(el('li', { class: 'imp-leaf', text: 'Java のコードに呼び出し元が見つかりません。' }));
+    node.append(list);
+  });
+  return node;
+}
+
+/** alternatives は、このメソッドを呼ぶ側から見た、実際に動くメソッドの候補の数 */
+function impactMethodTree(r, id, line, ancestors, alternatives) {
+  const m = r.methods[id];
+  const callers = m.callers || [];
+  const badge = m.entry ? el('span', { class: 'imp-kind', text: m.entry.kindLabel, 'data-tip': m.entry.label }) : null;
+  const multi = impactMultiBadge(alternatives || 0);
+  const where = el('span', { class: 'imp-where mono', text: `${m.file.split(/[\\/]/).pop()}:${line}` });
+  if (!callers.length || ancestors.has(id)) {
+    return el('div', { class: 'imp-leafnode' }, impactMethodButton(m, line), badge, multi, where,
+      el('span', { class: 'imp-count', text: ancestors.has(id) ? '（くり返し）' : m.entry ? '' : '呼び出し元なし' }));
+  }
+  const node = el('details', { class: 'imp-node' },
+    el('summary', {}, impactMethodButton(m, line), badge, multi, where,
+      el('span', { class: 'imp-count', text: `呼び出し元 ${callers.length}` })));
+  node.addEventListener('toggle', () => {
+    if (!node.open || node.dataset.filled) return;
+    node.dataset.filled = '1';
+    const next = new Set(ancestors).add(id);
+    node.append(el('ul', { class: 'imp-children' }, ...callers.map((c) => el('li', {},
+      r.methods[c.method] ? impactMethodTree(r, c.method, c.line, next, c.alternatives)
+        : el('span', { class: 'imp-leaf', text: '（上限に来たので、たどっていません）' })))));
+  });
+  return node;
+}
+
+async function openMethod(id, line) {
+  try {
+    await api('open', { method: id, line: line || '', gen: ui.generation }, 'POST');
+    toast('ファイルを開きました');
+  } catch (e) {
+    toast(e.status === 409 ? '読み込み直したので、影響範囲を調べ直してください。' : e.message, true);
+  }
+}
+
+/** 影響範囲を Markdown にする。Issue やレビューのコメントに貼る */
+function impactMarkdown(r) {
+  const q = ui.impactQuery || {};
+  const lines = ['# 影響範囲', ''];
+  lines.push(`- 検索: \`${q.q || '（すべて）'}\`${q.types && q.types.split(',').length < 4 ? `（種類: ${q.types}）` : ''}`);
+  lines.push(`- 一致した文: ${r.statementCount} 件${r.statementsTruncated ? `（先頭の ${r.statements.length} 件を調べた）` : ''}`);
+  const groups = impactGroups(r);
+  const stmt = (idx) => r.statementByIdx.get(idx);
+  let multi = false;
+  for (const [kind, label] of IMPACT_GROUPS) {
+    const tops = groups.get(kind);
+    if (!tops.length) continue;
+    lines.push('', `## ${label}`, '');
+    for (const t of tops) {
+      const m = r.methods[t.method];
+      lines.push(`- ${m.entry ? `\`${m.entry.label}\` ` : ''}${m.name}（${normPath(m.file)}:${m.line}）`);
+      for (const route of t.routes) {
+        const s = stmt(route.idx);
+        const path = impactRouteText(r, route.path, s.fullId, route.via);
+        if (path.includes('→（実装')) multi = true;
+        lines.push(`  - ${s.type} \`${s.fullId}\`: ${path}`);
+      }
+    }
+  }
+  const orphans = impactStatementsWithoutCallers(r);
+  if (orphans.length) {
+    lines.push('', '## 呼び出し元が見つからない文', '');
+    for (const s of orphans) lines.push(`- ${s.type} \`${s.fullId}\`（${normPath(s.file)}:${s.line}）`);
+  }
+  if (multi) lines.push('', `※「→（実装 N 個）」は、${IMPACT_MULTI_TIP}`);
+  if (r.truncated) lines.push('', `※ ${impactLimitNote(r)}`);
+  return lines.join('\n') + '\n';
 }
 
 // ---------------------------------------------------------------- 条件を組み立てる
@@ -773,6 +1068,7 @@ function renderEmpty() {
   $('results-empty').hidden = false;
   $('crud').hidden = true;
   $('colview').hidden = true;
+  $('impact').hidden = true;
   showDetail(null);
 }
 
@@ -890,7 +1186,8 @@ function renderAnalysis(d) {
 function currentText() {
   const d = ui.detail;
   if (!d) return null;
-  if (ui.view === 'file') return ui.fileData ? ui.fileData.content : null;
+  // ファイルを取れなかったときに、前に表示したほかのファイルをコピーしないようにする
+  if (ui.view === 'file') return ui.fileData && ui.fileData.path === normPath(d.relativePath) ? ui.fileData.content : null;
   if (ui.view === 'raw') return d.raw;
   return $('opt-annotate').checked ? d.annotated : d.plain;
 }
@@ -1004,6 +1301,8 @@ let filesSeq = 0;
 
 /** 文のあるファイルの一覧と、ファイルごとの検索に一致した文の数を取り直す */
 async function loadFiles() {
+  // 隠しているときは取らない。表示したときに取り直す
+  if ($('files-pane').hidden) return;
   if (!ui.generation) {
     ui.files = [];
     renderFileTree();
@@ -1075,19 +1374,20 @@ function renderFileTree() {
     const dirs = [...dir.dirs.values()].map(compactFolder).sort((a, b) => nameCollator.compare(a.name, b.name));
     for (const d of dirs) {
       // ファイル名で絞り込んでいるときは、見つかったファイルが見えるように、すべて開く
+      // （そのあいだは開閉できない。閉じても見た目が変わらず、絞り込みをやめたときに閉じてしまうので）
       const open = !!filter || !ui.closedFolders.has(d.path);
       const toggle = () => {
+        if (filter) return;
         if (ui.closedFolders.has(d.path)) ui.closedFolders.delete(d.path);
         else ui.closedFolders.add(d.path);
         localStorage.setItem('closedFolders', JSON.stringify([...ui.closedFolders]));
         renderFileTree();
       };
       rows.push(indent(el('li', {
-        class: 'ft-row folder' + (d.hits ? '' : ' none'), role: 'treeitem', tabindex: '0',
-        'aria-expanded': String(open),
+        class: 'ft-row folder' + (d.hits ? '' : ' none'), role: 'treeitem', tabindex: '-1',
+        'aria-expanded': String(open), 'data-key': 'd:' + d.path,
         'data-tip': `${d.path}\n${fileCountText(d)}`,
         onclick: toggle,
-        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } },
       }, el('span', { class: 'ft-caret', text: open ? '▾' : '▸' }),
       el('span', { class: 'ft-name', text: d.name }),
       filterBtn(d.path, 'このフォルダの下のファイル'),
@@ -1098,11 +1398,10 @@ function renderFileTree() {
     for (const f of sorted) {
       const ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
       rows.push(indent(el('li', {
-        class: 'ft-row file' + (f.hits ? '' : ' none'), role: 'treeitem', tabindex: '0',
-        'data-path': f.path,
+        class: 'ft-row file' + (f.hits ? '' : ' none'), role: 'treeitem', tabindex: '-1',
+        'data-path': f.path, 'data-key': 'f:' + f.path,
         'data-tip': `${f.path}\n${fileCountText(f)}\n押すと、ファイルの全体を右に表示します。`,
         onclick: () => showFile(f.path),
-        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); showFile(f.path); } },
       }, el('span', { class: 'ft-icon ft-' + ext, text: ext === 'xml' ? 'X' : 'J' }),
       el('span', { class: 'ft-name', text: f.name }),
       filterBtn(f.path, 'このファイル'),
@@ -1115,18 +1414,73 @@ function renderFileTree() {
       ? 'フォルダを読み込むと、文のあるファイルを表示します。'
       : (filter || hitsOnly ? '条件に合うファイルがありません。' : '文のあるファイルがありません。') }));
   }
+  // 描き直す前にフォーカスのあった行に、描き直したあともフォーカスを置く
+  const focusedKey = tree.contains(document.activeElement) && document.activeElement.dataset
+    ? document.activeElement.dataset.key : null;
   tree.replaceChildren(...rows);
   const hitFiles = ui.files.filter((f) => f.hits > 0).length;
   $('files-summary').textContent = ui.generation ? `${hitFiles} / ${ui.files.length}` : '';
-  $('files-summary').title = ui.generation ? `検索に一致した文のあるファイル ${hitFiles} 個 / 文のあるファイル ${ui.files.length} 個` : '';
+  $('files-summary').dataset.tip = ui.generation ? `検索に一致した文のあるファイル ${hitFiles} 個 / 文のあるファイル ${ui.files.length} 個` : '';
   markCurrentFile();
+  const focused = focusedKey && [...tree.querySelectorAll('.ft-row')].find((li) => li.dataset.key === focusedKey);
+  if (focused) {
+    setTreeFocus(focused);
+    focused.focus();
+  }
 }
 
 /** 右に表示している文のファイルに、一覧で印を付ける */
 function markCurrentFile() {
   const path = ui.detail ? normPath(ui.detail.relativePath) : null;
-  for (const li of $('file-tree').querySelectorAll('.ft-row.file')) {
+  const tree = $('file-tree');
+  for (const li of tree.querySelectorAll('.ft-row.file')) {
     li.classList.toggle('current', li.dataset.path === path);
+  }
+  // Tab で一覧に入ったときは、表示しているファイルの行（無ければ先頭の行）に止まる
+  if (!tree.querySelector('.ft-row[tabindex="0"]') || !tree.contains(document.activeElement)) {
+    const row = tree.querySelector('.ft-row.current') || tree.querySelector('.ft-row');
+    if (row) setTreeFocus(row);
+  }
+}
+
+/** ファイルの一覧で、Tab で止まる行を 1 つにする */
+function setTreeFocus(row) {
+  for (const li of $('file-tree').querySelectorAll('.ft-row[tabindex="0"]')) li.tabIndex = -1;
+  row.tabIndex = 0;
+}
+
+/** ファイルの一覧のキー操作。↑ ↓ で行を移り、→ ← でフォルダを開け閉めし、Enter で開く */
+function fileTreeKeydown(e) {
+  const row = e.target;
+  if (!row.classList || !row.classList.contains('ft-row')) return;
+  const rows = [...$('file-tree').querySelectorAll('.ft-row')];
+  const i = rows.indexOf(row);
+  const folder = row.classList.contains('folder');
+  const open = row.getAttribute('aria-expanded') === 'true';
+  let next = null;
+  switch (e.key) {
+    case 'ArrowDown': next = rows[i + 1]; break;
+    case 'ArrowUp': next = rows[i - 1]; break;
+    case 'Home': next = rows[0]; break;
+    case 'End': next = rows[rows.length - 1]; break;
+    case 'ArrowRight':
+      if (folder && !open) row.click();
+      else if (folder) next = rows[i + 1];
+      break;
+    case 'ArrowLeft':
+      if (folder && open) row.click();
+      break;
+    case 'Enter':
+    case ' ':
+      row.click();
+      break;
+    default:
+      return;
+  }
+  e.preventDefault();
+  if (next) {
+    setTreeFocus(next);
+    next.focus();
   }
 }
 
@@ -1153,8 +1507,12 @@ function initFilesPane() {
     localStorage.setItem('filesShown', shown ? '1' : '0');
   };
   setShown(localStorage.getItem('filesShown') !== '0');
-  $('files-toggle').addEventListener('click', () => setShown($('files-pane').hidden));
+  $('files-toggle').addEventListener('click', () => {
+    setShown($('files-pane').hidden);
+    loadFiles();
+  });
   $('files-filter').addEventListener('input', renderFileTree);
+  $('file-tree').addEventListener('keydown', fileTreeKeydown);
   $('files-hits-only').addEventListener('change', renderFileTree);
   $('files-collapse').addEventListener('click', () => {
     const all = new Set();
@@ -1203,10 +1561,14 @@ function tipText(target) {
   if (target.hasAttribute('title')) {
     const t = target.getAttribute('title');
     target.removeAttribute('title');
+    // 画面を描き直すときに title を入れ直すことがあるので、空になったら前の説明も消す
     if (t) {
       target.dataset.tip = t;
       // 読み上げでは、これまでどおり説明として読む
       target.setAttribute('aria-description', t);
+    } else {
+      delete target.dataset.tip;
+      target.removeAttribute('aria-description');
     }
   }
   return target.dataset.tip;
@@ -1532,6 +1894,7 @@ function renderCallers(d) {
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
       }, el('span', { class: 'where mono', text: `${c.relativePath.split(/[\\/]/).pop()}:${c.line}` }),
       el('span', { class: 'method', text: c.method }),
+      c.via ? impactViaBadge(c.via) : null,
       el('code', { class: 'call', text: c.code }));
     })));
 }
@@ -1569,6 +1932,7 @@ const EXPORT_TITLE = {
   statements: '検索に一致した文を CSV ファイルに出力します',
   tables: '表示しているテーブル（CRUD）の表を、絞り込みと並び順のまま CSV ファイルに出力します',
   columns: '表示している列の使われ方の表を、絞り込みと並び順のまま CSV ファイルに出力します',
+  impact: '検索に一致した文の影響範囲を、入口から文までの呼び出しの経路ごとに 1 行で CSV ファイルに出力します',
 };
 
 /** 表示している一覧（文、テーブルの CRUD 表、列の使われ方の表）に合わせて、CSV に出力する条件を作る */
@@ -1593,7 +1957,7 @@ async function exportCsv() {
   try {
     const text = await api('export', exportParams());
     const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
-    const suffix = { statements: '', tables: '-crud', columns: '-columns' }[ui.listView] || '';
+    const suffix = { statements: '', tables: '-crud', columns: '-columns', impact: '-impact' }[ui.listView] || '';
     const a = el('a', { href: URL.createObjectURL(blob), download: `mybatis-sql-search${suffix}-${timestamp()}.csv` });
     document.body.append(a);
     a.click();
@@ -1799,8 +2163,16 @@ function bindEvents() {
       setListView(b.dataset.list);
       if (b.dataset.list === 'tables') loadTables();
       if (b.dataset.list === 'columns') loadColumns();
+      if (b.dataset.list === 'impact') loadImpact();
     });
   }
+  $('impact-copy').addEventListener('click', () => {
+    if (ui.impact) copyText(impactMarkdown(ui.impact), '影響範囲の Markdown ');
+  });
+  $('impact-tests').addEventListener('change', () => {
+    localStorage.setItem('impactTests', $('impact-tests').checked ? '1' : '0');
+    renderImpact();
+  });
   $('crud-filter').addEventListener('input', renderTables);
   for (const th of document.querySelectorAll('#crud th')) {
     th.addEventListener('click', () => {
@@ -1871,6 +2243,7 @@ async function init() {
     b.setAttribute('aria-selected', String(b.dataset.list === ui.listView));
   }
   $('sort-label').hidden = ui.listView !== 'statements';
+  $('impact-tests').checked = localStorage.getItem('impactTests') === '1';
   bindEvents();
   initSplitter();
   initFilesPane();

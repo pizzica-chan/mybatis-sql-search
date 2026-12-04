@@ -142,6 +142,23 @@ class WebServerTest {
         assertTrue(!glob.contains("\"total\":0,"), glob);
     }
 
+    @Test
+    void impactReturnsStatementsRoutesAndCsv() throws Exception {
+        String gen = generation();
+        HttpResponse<String> res = get("/api/impact?gen=" + gen + "&q=" + enc("table:accounts"), token);
+        assertEquals(200, res.statusCode(), res.body());
+        assertTrue(res.body().contains("\"statements\":[{\"idx\":"), res.body());
+        assertTrue(res.body().contains("\"tops\":["), res.body());
+        assertTrue(res.body().contains("\"methods\":{"), res.body());
+        assertEquals(409, get("/api/impact?gen=999&q=x", token).statusCode());
+
+        String csv = get("/api/export?kind=impact&q=" + enc("table:accounts"), token).body();
+        assertTrue(csv.startsWith("﻿\"入口の種類\",\"入口\""), csv);
+        // 呼び出しの木を作ったあとでも、ほかの世代のメソッドは開かない
+        assertEquals(409, post("/api/open", "method=0&gen=999", token).statusCode());
+        assertEquals(404, post("/api/open", "method=999999&gen=" + gen, token).statusCode());
+    }
+
     private static String generation() throws Exception {
         Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(get("/api/state", token).body());
         assertTrue(gen.find());
