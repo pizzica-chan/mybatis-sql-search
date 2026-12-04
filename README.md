@@ -53,7 +53,7 @@ MyBatis と同じく、次の値で `${...}` を置き換えます。値の分�
 
 ### Provider の SQL の推定
 
-Provider のメソッドは実行しないで、ソースを読んで SQL を組み立てます。メソッドは MyBatis と同じく、`method` で指定した名前、指定が無ければ `provideSql`（Provider が `ProviderMethodResolver` を実装していれば mapper のメソッドと同じ名前）で探します。`method` を指定せず `provideSql` も無いときは、mapper のメソッドと同じ名前のメソッドがあれば、そのメソッドから推定した SQL を表示し、MyBatis では実行するとエラーになることを「注意」に表示します。
+Provider のメソッドは実行しないで、ソースを読んで SQL を組み立てます。メソッドは MyBatis と同じく、`method` で指定した名前、指定が無ければ `provideSql`（Provider が `ProviderMethodResolver` を実装していれば mapper のメソッドと同じ名前）で、Provider の親クラスから受け継いだメソッドも含めて探します。`method` を指定せず `provideSql` も無いときは、mapper のメソッドと同じ名前のメソッドがあれば、そのメソッドから推定した SQL を表示し、MyBatis では実行するとエラーになることを「注意」に表示します。
 
 - SQL ビルダー（`new SQL() {{ SELECT(...); FROM(...); }}` や `new SQL().SELECT(...).FROM(...)`）は、呼び出しを書いた順に集めて、MyBatis と同じ形の SQL にする
 - 副問い合わせを別の `new SQL()` で組み立てて引数に渡した SQL も、MyBatis と同じ形にする（変数に入れてから渡したものを含む）。SQL ビルダーを引数に渡した同じクラスのメソッド（`addConditions(sql, p)` のような、共通の条件を足すメソッド）の中の呼び出しも、呼んだ位置に入れる
@@ -262,7 +262,7 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 
 ### 警告
 
-読み込めなかったファイル、参照先が見つからない include、resultMap の `select` に書いた文が見つからないもの、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE の無い mapper XML など）、意図した SQL にならない書き方（`<where>` の中で `1AND` のように語がつながるところ、取り除かれない `AND(` など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
+読み込めなかったファイル、参照先が見つからない include、resultMap の `select` に書いた文が見つからないもの、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE や namespace の無い mapper XML など）、意図した SQL にならない書き方（`<where>` の中で `1AND` のように語がつながるところ、取り除かれない `AND(` など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
 
 ## コマンドラインで使う
 

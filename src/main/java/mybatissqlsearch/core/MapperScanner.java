@@ -196,6 +196,9 @@ public final class MapperScanner {
                     + "DOCTYPE の無いファイルは読み込みでエラーになります");
         }
         String namespace = node.attr("namespace") == null ? "" : node.attr("namespace").trim();
+        if (namespace.isEmpty()) {
+            warnings.add(relative + ": mapper の namespace がありません。MyBatis では読み込みでエラーになります");
+        }
         return new Mapper(file, relative, namespace, node, text.split("\\r\\n|\\n|\\r", -1));
     }
 

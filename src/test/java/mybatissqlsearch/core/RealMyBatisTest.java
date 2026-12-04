@@ -150,6 +150,15 @@ class RealMyBatisTest {
     }
 
     @Test
+    void mapperWithoutNamespaceFailsInMyBatisAndIsWarnedHere() throws Exception {
+        Path xml = write("m/NoNs.xml", HEAD + "<mapper><select id=\"s\">SELECT 1</select></mapper>");
+        BuilderException e = assertThrows(BuilderException.class, () -> parseWithMyBatis(xml));
+        assertTrue(String.valueOf(e.getCause()).contains("namespace cannot be empty"), String.valueOf(e.getCause()));
+        LoadResult r = MapperScanner.load(dir, null);
+        assertTrue(r.warnings().stream().anyMatch(w -> w.contains("namespace がありません")), r.warnings().toString());
+    }
+
+    @Test
     void unknownElementFailsInMyBatisAndIsWarnedHere() throws Exception {
         Path xml = write("m/E.xml", HEAD
                 + "<mapper namespace=\"m.E\"><select id=\"bold\">SELECT * FROM t WHERE <b>x = 1</b></select></mapper>");

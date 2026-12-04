@@ -223,29 +223,30 @@ public final class JavaMapperReader {
             if (provider.isEmpty()) {
                 notes.add("Provider のクラス " + providerName + " のソースがフォルダの中に見つかりません。SQL を推定できません。");
             } else {
-                Optional<MethodDeclaration> pm = findProviderMethod(provider.get().type(), methodName,
-                        method.getNameAsString());
+                Optional<ProviderMethod> pm = findProviderMethod(provider.get(), methodName, method.getNameAsString());
                 if (pm.isEmpty() && methodName.isEmpty()) {
                     // MyBatis では見つからないが、mapper のメソッドと同じ名前のメソッドがあれば、それで SQL を表示する
-                    pm = findMethod(provider.get().type(), method.getNameAsString());
+                    pm = findMethod(provider.get(), method.getNameAsString());
                     pm.ifPresent(m -> notes.add("method を指定していないので、MyBatis は Provider の provideSql を探します。"
                             + "provideSql が無いので実行するとエラーになりますが、ここでは mapper のメソッドと同じ名前の "
-                            + m.getNameAsString() + " を使いました。"));
+                            + m.method().getNameAsString() + " を使いました。"));
                 }
                 if (pm.isEmpty()) {
                     notes.add("Provider のメソッド " + providerName + "#"
                             + (methodName.isEmpty() ? "provideSql" : methodName) + " が見つかりません。SQL を推定できません。");
                 } else {
-                    JavaSources.TypeLocation p = provider.get();
+                    // 親クラスに書いたメソッドは、親クラスのファイルの import や定数で値を決める
+                    JavaSources.TypeLocation p = pm.get().location();
+                    MethodDeclaration body = pm.get().method();
                     evaluator.takeGuessed();
-                    sql = evaluator.evalMethod(pm.get(), new ExprEvaluator.Ctx(p.unit(), p.type(), pm.get()));
+                    sql = evaluator.evalMethod(body, new ExprEvaluator.Ctx(p.unit(), p.type(), body));
                     boolean guessed = evaluator.takeGuessed();
-                    notes.add("Provider のメソッド " + p.type().getNameAsString() + "#" + pm.get().getNameAsString()
+                    notes.add("Provider のメソッド " + p.type().getNameAsString() + "#" + body.getNameAsString()
                             + " のソースから推定した SQL です。if の中で足す句も、すべて含めています。"
                             + (guessed ? "ソースから値が決まらない部分は ${式} の形で残しました。" : ""));
                     String[] providerLines = sources.text(p.file()).split("\\r\\n|\\n|\\r", -1);
-                    int ps = line(pm.get(), true);
-                    int pe = line(pm.get(), false);
+                    int ps = line(body, true);
+                    int pe = line(body, false);
                     raw.append("\n\n// ---- Provider: ").append(sources.relative(p.file())).append(':').append(ps)
                             .append(" ----\n").append(extract(providerLines, ps, pe));
                 }
@@ -269,23 +270,47 @@ public final class JavaMapperReader {
      * 無ければ、Provider が ProviderMethodResolver を実装していれば mapper のメソッドと同じ名前、
      * それ以外は provideSql。
      */
-    private static Optional<MethodDeclaration> findProviderMethod(TypeDeclaration<?> provider, String methodName,
-                                                                  String mapperMethod) {
+    private Optional<ProviderMethod> findProviderMethod(JavaSources.TypeLocation provider, String methodName,
+                                                        String mapperMethod) {
         if (!methodName.isEmpty()) {
             return findMethod(provider, methodName);
         }
-        boolean resolverInterface = provider instanceof ClassOrInterfaceDeclaration c
-                && c.getImplementedTypes().stream().anyMatch(t -> t.getNameAsString().equals("ProviderMethodResolver"));
+        boolean resolverInterface = false;
+        for (JavaSources.TypeLocation t : classChain(provider)) {
+            resolverInterface |= t.type() instanceof ClassOrInterfaceDeclaration c
+                    && c.getImplementedTypes().stream().anyMatch(i -> i.getNameAsString().equals("ProviderMethodResolver"));
+        }
         return findMethod(provider, resolverInterface ? mapperMethod : "provideSql");
     }
 
-    private static Optional<MethodDeclaration> findMethod(TypeDeclaration<?> type, String name) {
-        for (MethodDeclaration m : type.getMethodsByName(name)) {
-            if (m.getBody().isPresent()) {
-                return Optional.of(m);
+    /** Provider のメソッドと、それを書いたクラス */
+    private record ProviderMethod(JavaSources.TypeLocation location, MethodDeclaration method) {
+    }
+
+    /** MyBatis は Provider の public メソッドを、親クラスから受け継いだものも含めて探す */
+    private Optional<ProviderMethod> findMethod(JavaSources.TypeLocation type, String name) {
+        for (JavaSources.TypeLocation t : classChain(type)) {
+            for (MethodDeclaration m : t.type().getMethodsByName(name)) {
+                if (m.getBody().isPresent()) {
+                    return Optional.of(new ProviderMethod(t, m));
+                }
             }
         }
         return Optional.empty();
+    }
+
+    /** クラスと、フォルダの中にある親クラス。子から親の順 */
+    private List<JavaSources.TypeLocation> classChain(JavaSources.TypeLocation type) {
+        List<JavaSources.TypeLocation> chain = new ArrayList<>();
+        for (JavaSources.TypeLocation t = type; t != null && chain.size() < 10; ) {
+            chain.add(t);
+            if (!(t.type() instanceof ClassOrInterfaceDeclaration c) || c.getExtendedTypes().isEmpty()) {
+                break;
+            }
+            t = evaluator.resolveType(c.getExtendedTypes(0).getNameWithScope(), new ExprEvaluator.Ctx(t.unit(), t.type(), null))
+                    .orElse(null);
+        }
+        return chain;
     }
 
     /** @SelectKey を、mapper XML の selectKey と同じ形のコメントにして、条件付きの SQL の先頭に付ける。 */
