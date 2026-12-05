@@ -61,6 +61,12 @@ public final class MapperScanner {
     }
 
     private record Files3(List<Path> xml, List<Path> java, List<Path> properties) {
+        List<Path> all() {
+            List<Path> all = new ArrayList<>(xml);
+            all.addAll(java);
+            all.addAll(properties);
+            return List.copyOf(all);
+        }
     }
 
     private MapperScanner() {
@@ -125,7 +131,7 @@ public final class MapperScanner {
 
         report.accept("読み込み完了");
         return new LoadResult(root, statements, mappers.size(), javaReader.mapperFileCount(),
-                new ArrayList<>(warnings), List.copyOf(files.java()), List.copyOf(xmlBeans));
+                new ArrayList<>(warnings), List.copyOf(files.java()), List.copyOf(xmlBeans), files.all());
     }
 
     private static String qualify(String namespace, String id) {

@@ -29,6 +29,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import mybatissqlsearch.core.Impact;
 import mybatissqlsearch.javasrc.CallGraph;
@@ -129,7 +130,8 @@ final class WebServer {
                 return;
             }
             if (path.equals("/api/ping")) {
-                sendJson(ex, 200, Map.of("app", APP_ID));
+                // pid は、stop.bat がアプリの終わりを待つのに使う
+                sendJson(ex, 200, Map.of("app", APP_ID, "pid", ProcessHandle.current().pid()));
                 return;
             }
             if (!path.startsWith("/api/")) {
@@ -150,6 +152,8 @@ final class WebServer {
                 case "/api/schema" -> sendJson(ex, 200, schema());
                 case "/api/files" -> sendJson(ex, 200, files(params));
                 case "/api/file" -> file(ex, params);
+                case "/api/source" -> source(ex, params);
+                case "/api/definition" -> definition(ex, params);
                 case "/api/impact" -> impact(ex, params);
                 case "/api/statement" -> statement(ex, params);
                 case "/api/warnings" -> warnings(ex);
@@ -560,6 +564,10 @@ final class WebServer {
                     continue;
                 }
                 display.putIfAbsent(t, c.substring(0, dot));
+                if (c.endsWith(".*")) {
+                    // SELECT * などの「*」は列の候補に出さない
+                    continue;
+                }
                 columns.computeIfAbsent(t, k -> new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER))
                         .add(c.substring(dot + 1));
             }
@@ -655,7 +663,7 @@ final class WebServer {
     }
 
     /**
-     * 文のあるファイルの一覧。ファイルごとに、文の数と、検索に一致した文の数を返す。
+     * 読み込みで読んだファイルの一覧。ファイルごとに、文の数（文の無いファイルは 0）と、検索に一致した文の数を返す。
      * 左端のファイルの一覧に使う。
      */
     private Map<String, Object> files(Map<String, String> params) {
@@ -673,6 +681,11 @@ final class WebServer {
             query = null;
         }
         Map<String, int[]> counts = new java.util.TreeMap<>(WebServer::compareNatural);
+        // 文の無いファイルも、文の数を 0 にして並べる
+        Path root = snap.result().root();
+        for (Path f : snap.result().allFiles()) {
+            counts.put(root.relativize(f).toString(), new int[2]);
+        }
         for (SqlStatement s : snap.result().statements()) {
             int[] c = counts.computeIfAbsent(s.relativePath(), k -> new int[2]);
             c[0]++;
@@ -1006,49 +1019,197 @@ final class WebServer {
     }
 
     private void open(HttpExchange ex, Map<String, String> params) throws IOException {
-        if (params.containsKey("method")) {
-            openMethod(ex, params);
-            return;
+        SourceTarget t = sourceTarget(ex, params);
+        if (t != null) {
+            openInEditor(ex, t.file(), t.line());
         }
-        SqlStatement s = statementOf(ex, params);
-        if (s == null) {
-            return;
+    }
+
+    /** 開くファイルと行。relativePath は読み込んだフォルダからのパス */
+    /** 1 つの名前から返す文の候補の上限 */
+    private static final int MAX_DEFINITION_STATEMENTS = 50;
+
+    /** 語の形。Java の識別子に使える文字だけ */
+    private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}\\p{N}_$]+");
+
+    /**
+     * 読み込んだフォルダの中で、画面に表示してよいファイル（読み込みで読んだ XML、Java のソース、properties と、文を書いたファイル）。
+     * path は読み込んだフォルダからの相対パス（区切りは / でも \ でもよい）。無ければ null
+     */
+    private static Path readableFile(LoadResult r, String path) {
+        if (path == null || path.isBlank()) {
+            return null;
         }
-        // caller を渡すと、文の代わりに、その番号の呼び出し元のファイルと行を開く
-        Path file = s.file();
-        int line = s.startLine();
-        int caller = (int) parseLong(params.get("caller"), -1);
-        if (params.containsKey("caller")) {
-            if (caller < 0 || caller >= s.callers().size()) {
-                sendJson(ex, 404, Map.of("error", "呼び出し元が見つかりません。"));
-                return;
+        String want = path.replace('\\', '/');
+        for (Path f : r.allFiles()) {
+            if (r.root().relativize(f).toString().replace('\\', '/').equals(want)) {
+                return f;
             }
-            file = s.callers().get(caller).file();
-            line = s.callers().get(caller).line();
         }
-        openInEditor(ex, file, line);
+        for (SqlStatement s : r.statements()) {
+            if (s.relativePath().replace('\\', '/').equals(want)) {
+                return s.file();
+            }
+        }
+        return null;
     }
 
     /**
-     * 影響範囲に出したメソッドのファイルを開く。line を渡すと、メソッドの宣言の行の代わりに、その行を開く。
-     * 開けるのは、呼び出しの木を作った世代のメソッドのファイルだけ。
+     * ソースの path の atLine 行に書いた name の定義の候補を返す。
+     * メソッドやクラスの宣言に加えて、mapper のメソッドなら、そのメソッドの文を返す
      */
-    private void openMethod(HttpExchange ex, Map<String, String> params) throws IOException {
+    private void definition(HttpExchange ex, Map<String, String> params) throws IOException {
         AppState.Snapshot snap = state.snapshot();
-        GraphCache c = graphCache;
         long gen = parseLong(params.get("gen"), -1);
-        if (snap == null || gen != snap.generation() || c == null || c.generation() != gen) {
+        if (snap == null || gen != snap.generation()) {
             sendJson(ex, 409, Map.of("error", "stale"));
             return;
         }
-        int id = (int) parseLong(params.get("method"), -1);
-        if (id < 0 || id >= c.graph().size()) {
-            sendJson(ex, 404, Map.of("error", "メソッドが見つかりません。"));
+        String name = params.getOrDefault("name", "");
+        if (!IDENTIFIER.matcher(name).matches()) {
+            sendJson(ex, 400, Map.of("error", "名前が正しくありません: " + name));
             return;
         }
-        CallGraph.Method m = c.graph().method(id);
-        int line = (int) parseLong(params.get("line"), m.line());
-        openInEditor(ex, m.file(), line > 0 ? line : m.line());
+        LoadResult r = snap.result();
+        Path file = readableFile(r, params.get("path"));
+        int line = (int) parseLong(params.get("atLine"), 0);
+        List<CallGraph.Definition> defs = callGraph(snap).definitionsOf(file, line, name);
+        List<Map<String, Object>> out = new ArrayList<>();
+        Set<Integer> statementIdxs = new LinkedHashSet<>();
+        List<SqlStatement> list = r.statements();
+        for (CallGraph.Definition d : defs) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("kind", d.kind());
+            m.put("label", d.label());
+            m.put("path", d.relativePath().replace('\\', '/'));
+            m.put("line", d.line());
+            out.add(m);
+            if (d.kind().equals("method")) {
+                for (int i = 0; i < list.size(); i++) {
+                    SqlStatement s = list.get(i);
+                    if (d.type().equals(s.namespace()) && d.name().equals(s.id())) {
+                        statementIdxs.add(i);
+                    }
+                }
+            }
+        }
+        // ソースから定義が見つからない名前（XML の id など）は、同じ id の文を候補にする
+        if (defs.isEmpty()) {
+            for (int i = 0; i < list.size() && statementIdxs.size() < MAX_DEFINITION_STATEMENTS; i++) {
+                if (name.equals(list.get(i).id())) {
+                    statementIdxs.add(i);
+                }
+            }
+        }
+        for (int i : statementIdxs) {
+            SqlStatement s = list.get(i);
+            String ns = s.namespace() == null ? "" : s.namespace();
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("kind", "statement");
+            m.put("idx", i);
+            m.put("label", ns.substring(ns.lastIndexOf('.') + 1) + "." + s.id() + "（" + s.type() + "）");
+            m.put("path", s.relativePath().replace('\\', '/'));
+            m.put("line", s.startLine());
+            out.add(m);
+        }
+        sendJson(ex, 200, Map.of("name", name, "definitions", out));
+    }
+
+    private record SourceTarget(Path file, String relativePath, int line) {
+    }
+
+    /**
+     * 開くファイルと行を、パラメーターから決める。決められなければ、エラーを返して null。
+     *
+     * <ul>
+     *   <li>method: 影響範囲に出したメソッド。line を渡すと、宣言の行の代わりにその行。
+     *       開けるのは、呼び出しの木を作った世代のメソッドのファイルだけ</li>
+     *   <li>idx と caller: 文の、その番号の呼び出し元</li>
+     *   <li>idx だけ: 文を書いたファイル</li>
+     *   <li>path: 読み込んだフォルダの中の Java のソースか文を書いたファイル。line を渡すと、その行</li>
+     * </ul>
+     */
+    private SourceTarget sourceTarget(HttpExchange ex, Map<String, String> params) throws IOException {
+        if (params.containsKey("path")) {
+            AppState.Snapshot snap = state.snapshot();
+            long gen = parseLong(params.get("gen"), -1);
+            if (snap == null || gen != snap.generation()) {
+                sendJson(ex, 409, Map.of("error", "stale"));
+                return null;
+            }
+            Path file = readableFile(snap.result(), params.get("path"));
+            if (file == null) {
+                sendJson(ex, 404, Map.of("error", "ファイルが見つかりません: " + params.get("path")));
+                return null;
+            }
+            int line = (int) parseLong(params.get("line"), 1);
+            return new SourceTarget(file, snap.result().root().relativize(file).toString(), Math.max(1, line));
+        }
+        if (params.containsKey("method")) {
+            AppState.Snapshot snap = state.snapshot();
+            GraphCache c = graphCache;
+            long gen = parseLong(params.get("gen"), -1);
+            if (snap == null || gen != snap.generation() || c == null || c.generation() != gen) {
+                sendJson(ex, 409, Map.of("error", "stale"));
+                return null;
+            }
+            int id = (int) parseLong(params.get("method"), -1);
+            if (id < 0 || id >= c.graph().size()) {
+                sendJson(ex, 404, Map.of("error", "メソッドが見つかりません。"));
+                return null;
+            }
+            CallGraph.Method m = c.graph().method(id);
+            int line = (int) parseLong(params.get("line"), m.line());
+            return new SourceTarget(m.file(), m.relativePath(), line > 0 ? line : m.line());
+        }
+        SqlStatement s = statementOf(ex, params);
+        if (s == null) {
+            return null;
+        }
+        if (!params.containsKey("caller")) {
+            return new SourceTarget(s.file(), s.relativePath(), s.startLine());
+        }
+        int caller = (int) parseLong(params.get("caller"), -1);
+        if (caller < 0 || caller >= s.callers().size()) {
+            sendJson(ex, 404, Map.of("error", "呼び出し元が見つかりません。"));
+            return null;
+        }
+        Caller c = s.callers().get(caller);
+        return new SourceTarget(c.file(), c.relativePath(), c.line());
+    }
+
+    /**
+     * 呼び出し元や影響範囲のメソッドのファイルの中身を返す（画面のダイアログで表示する）。
+     * 返すのは、open と同じパラメーターで決まる、読み込んだフォルダの中のファイルだけ。
+     */
+    private void source(HttpExchange ex, Map<String, String> params) throws IOException {
+        SourceTarget t = sourceTarget(ex, params);
+        if (t == null) {
+            return;
+        }
+        byte[] bytes;
+        try {
+            if (Files.size(t.file()) > MAX_FILE_BYTES) {
+                sendJson(ex, 413, Map.of("error", "ファイルが大きすぎるので表示しません（"
+                        + (MAX_FILE_BYTES / 1024 / 1024) + " MB まで）: " + t.relativePath()));
+                return;
+            }
+            bytes = Files.readAllBytes(t.file());
+        } catch (IOException e) {
+            sendJson(ex, 500, Map.of("error", "ファイルを読み込めません: " + e.getMessage()));
+            return;
+        }
+        boolean xml = t.file().toString().toLowerCase(Locale.ROOT).endsWith(".xml");
+        String text = xml ? mybatissqlsearch.core.MapperScanner.decode(bytes) : JavaSources.decode(bytes);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("path", t.relativePath().replace('\\', '/'));
+        m.put("file", t.file().toString());
+        // properties は色を付けずに表示する
+        boolean java = t.file().toString().toLowerCase(Locale.ROOT).endsWith(".java");
+        m.put("lang", xml ? "xml" : java ? "java" : "text");
+        m.put("line", t.line());
+        m.put("text", text.replace("\r\n", "\n").replace('\r', '\n'));
+        sendJson(ex, 200, m);
     }
 
     private void openInEditor(HttpExchange ex, Path file, int line) throws IOException {

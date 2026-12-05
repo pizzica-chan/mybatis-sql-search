@@ -115,7 +115,10 @@ public final class SearchQuery {
                         filters.add(filter);
                         if (!exclude && isNameFilter(filter.kind())) {
                             for (String v : filter.values()) {
-                                highlights.add(nameHighlight(filter.kind(), v));
+                                Pattern h = nameHighlight(filter.kind(), v);
+                                if (h != null) {
+                                    highlights.add(h);
+                                }
                             }
                         }
                         continue;
@@ -203,11 +206,19 @@ public final class SearchQuery {
         return Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
-    /** SQL の中のテーブル名・列名に色を付ける正規表現（「テーブル.列」は列の部分）。 */
+    /**
+     * SQL の中のテーブル名・列名に色を付ける正規表現（「テーブル.列」は列の部分）。
+     * 列の部分がワイルドカードだけ（users.*）ならテーブルの部分に色を付ける。
+     * 色を付ける名前がワイルドカードだけ（table:* など）なら、すべての語に色が付くので null を返す。
+     */
     private static Pattern nameHighlight(String kind, String value) {
         String v = value;
         if (kind.equals("col") && v.contains(".")) {
-            v = v.substring(v.lastIndexOf('.') + 1);
+            int dot = v.lastIndexOf('.');
+            v = wildcardOnly(v.substring(dot + 1)) ? v.substring(0, dot) : v.substring(dot + 1);
+        }
+        if (wildcardOnly(v)) {
+            return null;
         }
         StringBuilder sb = new StringBuilder("(?<![\\p{L}\\p{N}_$])");
         for (char c : v.toCharArray()) {
@@ -221,6 +232,11 @@ public final class SearchQuery {
         }
         sb.append("(?![\\p{L}\\p{N}_$])");
         return Pattern.compile(sb.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    }
+
+    /** * と ? だけでできていて、* を含む（どんな名前にも一致する）か。 */
+    private static boolean wildcardOnly(String name) {
+        return name.indexOf('*') >= 0 && name.chars().allMatch(c -> c == '*' || c == '?');
     }
 
     /** ファイルの条件で比べるパス。区切りを / にそろえ、大文字と小文字を区別しない。 */
@@ -375,6 +391,8 @@ public final class SearchQuery {
     /**
      * 列（「テーブル.列」の形）が条件の値のどれかに一致するか。値にテーブルを書かなければ列の名前だけを比べる。
      * 値にテーブルを書いたときは、schema.table の table の部分だけでも一致させる。
+     * 値のテーブルがワイルドカードを含まない名前なら、そのテーブルの「*」（SELECT * など）にも一致させる。
+     * テーブルを書かない値やワイルドカードのテーブルでは「*」に一致させない（* を使う文がすべて一致してしまうため）。
      */
     private static boolean anyColumnMatches(Filter f, String column) {
         int dot = column.lastIndexOf('.');
@@ -387,8 +405,14 @@ public final class SearchQuery {
                 if (globToPattern(v).matcher(name).matches()) {
                     return true;
                 }
-            } else if (globToPattern(v.substring(vdot + 1)).matcher(name).matches()
-                    && nameMatches(globToPattern(v.substring(0, vdot)), table)) {
+                continue;
+            }
+            String vtable = v.substring(0, vdot);
+            if (!nameMatches(globToPattern(vtable), table)) {
+                continue;
+            }
+            if (globToPattern(v.substring(vdot + 1)).matcher(name).matches()
+                    || name.equals("*") && vtable.indexOf('*') < 0 && vtable.indexOf('?') < 0) {
                 return true;
             }
         }

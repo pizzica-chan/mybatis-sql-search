@@ -16,11 +16,20 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.swing.JOptionPane;
 import javax.swing.UIManager;
 
@@ -124,6 +133,112 @@ public final class Launcher {
         }
     }
 
+    /**
+     * 起動しているアプリを、画面の「終了」と同じ手順で終了する（stop.bat から使う）。
+     * アプリのプロセスが終わるまで待つので、戻ったあとは jar を上書きできる。
+     *
+     * @return 0: 終了した、または起動していなかった。1: 終了できなかった
+     */
+    public static int stop() {
+        Path instanceFile = dataDir().resolve("instance.port");
+        Integer port = readPort(instanceFile);
+        Long pid = port == null ? null : ping(port);
+        if (pid == null) {
+            System.out.println("MyBatis SQL Search は起動していません。");
+            return 0;
+        }
+        String base = "http://127.0.0.1:" + port;
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(2)).build();
+            String html = client.send(HttpRequest.newBuilder(URI.create(base + "/")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).body();
+            Matcher m = Pattern
+                    .compile("name=\"app-token\" content=\"([0-9a-fA-F]+)\"").matcher(html);
+            if (!m.find()) {
+                System.out.println("終了できませんでした: アプリの応答からトークンを読めませんでした。");
+                return 1;
+            }
+            int status = client.send(HttpRequest.newBuilder(URI.create(base + "/api/shutdown"))
+                    .header("X-Token", m.group(1)).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode();
+            if (status != 200) {
+                System.out.println("終了できませんでした: アプリが終了の要求を受け付けませんでした（HTTP " + status + "）。");
+                return 1;
+            }
+        } catch (IOException e) {
+            System.out.println("終了できませんでした: " + e.getMessage());
+            return 1;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return 1;
+        }
+        if (!waitForExit(port, pid)) {
+            System.out.println("終了を要求しましたが、10 秒たってもアプリが終わりません。");
+            return 1;
+        }
+        System.out.println("MyBatis SQL Search を終了しました。");
+        return 0;
+    }
+
+    /** アプリのプロセスが終わるまで、最長 10 秒待つ。pid が分からない古い版では、応答が無くなるまで待つ。 */
+    private static boolean waitForExit(int port, long pid) {
+        if (pid > 0) {
+            Optional<ProcessHandle> p = ProcessHandle.of(pid);
+            if (p.isEmpty()) {
+                return true;
+            }
+            try {
+                p.get().onExit().get(10, TimeUnit.SECONDS);
+                return true;
+            } catch (TimeoutException e) {
+                return false;
+            } catch (Exception e) {
+                return !p.get().isAlive();
+            }
+        }
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (ping(port) == null) {
+                try {
+                    // サーバーを止めてからプロセスが終わるまでの間を待つ
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return true;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** そのポートでこのアプリが動いていれば、プロセス ID（応答に無い古い版は 0）。動いていなければ null。 */
+    private static Long ping(int port) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/ping").openConnection();
+            c.setConnectTimeout(500);
+            c.setReadTimeout(1000);
+            try (var in = c.getInputStream()) {
+                String body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                if (!body.contains("\"" + WebServer.APP_ID + "\"")) {
+                    return null;
+                }
+                Matcher m = Pattern.compile("\"pid\"\\s*:\\s*(\\d+)").matcher(body);
+                return m.find() ? Long.parseLong(m.group(1)) : 0L;
+            } finally {
+                c.disconnect();
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     static Path dataDir() {
         String override = System.getProperty("mybatissqlsearch.dataDir");
         if (override != null && !override.isBlank()) {
@@ -151,19 +266,7 @@ public final class Launcher {
 
     /** そのポートで、このアプリが動いているか。別のアプリが同じポートを使っていることもあるので、応答の中身で見分ける。 */
     private static boolean isOurApp(int port) {
-        try {
-            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/ping").openConnection();
-            c.setConnectTimeout(500);
-            c.setReadTimeout(1000);
-            try (var in = c.getInputStream()) {
-                String body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-                return body.contains("\"" + WebServer.APP_ID + "\"");
-            } finally {
-                c.disconnect();
-            }
-        } catch (IOException e) {
-            return false;
-        }
+        return ping(port) != null;
     }
 
     private static void browse(String url) {

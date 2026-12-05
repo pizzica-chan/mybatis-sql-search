@@ -1,5 +1,5 @@
 @echo off
-rem Build the executable jar and put it in target\dist with start.bat and cli.bat.
+rem Build the executable jar and put it in target\dist with start.bat, cli.bat and stop.bat.
 rem Requires Maven and JDK 17 or later. It looks in JAVA_HOME first, then in the folders on PATH,
 rem and builds with the first JDK (with javac) whose version is 17 or later.
 setlocal
@@ -17,6 +17,13 @@ rem Maven runs the compiler and the tests with the JDK in JAVA_HOME.
 for %%D in ("%JDK_BIN%\..") do set "JAVA_HOME=%%~fD"
 echo Building with %JAVA_HOME%
 
+rem The running app locks target\dist\mybatis-sql-search.jar, and "mvn clean" fails on it.
+rem Build the jar first without cleaning, and quit the app with it (--stop), whatever version target\dist has.
+if exist target\dist\mybatis-sql-search.jar (
+  call mvn -q package -DskipTests || exit /b 1
+  "%JAVA_HOME%\bin\java.exe" -jar target\mybatis-sql-search.jar --stop || exit /b 1
+)
+
 call mvn -q clean package || exit /b 1
 
 if exist target\dist rmdir /s /q target\dist
@@ -24,11 +31,13 @@ mkdir target\dist
 copy /y target\mybatis-sql-search.jar target\dist\ >nul || exit /b 1
 copy /y src\dist\start.bat target\dist\ >nul || exit /b 1
 copy /y src\dist\cli.bat target\dist\ >nul || exit /b 1
+copy /y src\dist\stop.bat target\dist\ >nul || exit /b 1
 
 echo.
 echo Done: target\dist
 echo   start.bat  opens the search page in your browser
 echo   cli.bat    searches from the command line
+echo   stop.bat   quits the running app
 exit /b 0
 
 rem Use the folder %1 if it has java.exe and javac.exe of version 17 or later.

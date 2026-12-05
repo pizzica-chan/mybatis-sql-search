@@ -1,1 +1,3 @@
 target/
+# 動作確認用のサンプル（手元で使うだけ）
+local-samples/

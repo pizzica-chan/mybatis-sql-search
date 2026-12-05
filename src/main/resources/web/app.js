@@ -25,6 +25,10 @@ const ui = {
   colSort: { key: 'total', desc: true },
   schema: null,         // 読み込んだ文に出てくるテーブルと列（条件を組み立てるときの候補）
   appState: null,
+  pane: 'sql',          // 右の欄のタブ: sql | source
+  src: null,            // ソースのタブに表示しているファイル
+  srcHist: [],          // ソースのタブで表示した場所（{ path, line, word, scrollTop, defs }）。戻る・進むに使う
+  srcPos: -1,
 };
 const OPS = [['c', 'C', 'insert'], ['r', 'R', 'select'], ['u', 'U', 'update'], ['d', 'D', 'delete']];
 const LIST_VIEWS = ['statements', 'tables', 'columns', 'impact'];
@@ -35,6 +39,8 @@ const CLAUSES = [
   ['SET', 'SET', 'set'], ['VALUE', '値', 'value'], ['OTHER', 'その他', null],
 ];
 const CLAUSE_LABEL = Object.fromEntries(CLAUSES.map(([k, label]) => [k, label]));
+// 詳細の「参照する列」に出す句の名前。表の見出しより幅に余裕があるので、「値」を言い換える
+const COLUMN_CLAUSE_NAMES = { VALUE: 'SET の右辺・VALUES' };
 
 /** 「WHERE に」「値に」のように、英字で終わる語のあとにだけ空白を入れて助詞を付ける */
 function withParticle(word, particle) {
@@ -100,6 +106,7 @@ function el(tag, attrs = {}, ...children) {
   for (const [k, v] of Object.entries(attrs)) {
     if (k === 'class') e.className = v;
     else if (k === 'text') e.textContent = v;
+    else if (k === 'act') e.actTarget = v; // 右クリックのメニューと操作の案内に使う
     else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else e.setAttribute(k, v);
   }
@@ -137,7 +144,7 @@ function appendHighlighted(parent, text, ranges) {
 /** テーブル名と操作（例: users と "CU"）の小さな札。クリックすると table: の条件を足す */
 function tableChip(t, clickable) {
   const ops = el('span', { class: 'ops' }, ...[...t.ops].map((o) => el('span', { class: 'op op-' + o, text: o })));
-  const attrs = { class: 'tchip', title: `${t.name}（${opsTitle(t.ops)}）` };
+  const attrs = { class: 'tchip', title: `${t.name}（${opsTitle(t.ops)}）`, act: { kind: 'table', name: t.name, click: clickable ? 'table' : null } };
   if (clickable) {
     attrs.role = 'button';
     attrs.tabindex = '0';
@@ -156,14 +163,22 @@ function opsTitle(ops) {
 /** 検索欄に「名前:値」の絞り込みの条件を足して検索する。negate なら先頭に - を付ける */
 function addFilter(kind, value, negate = false) {
   const v = /\s/.test(value) ? `"${value}"` : value;
-  const token = `${negate ? '-' : ''}${kind}:${v}`;
+  addTerm(`${negate ? '-' : ''}${kind}:${v}`, true);
+}
+
+/** 検索欄に語を足して検索する。空白を含む語は " で囲む。filter なら絞り込みの条件 */
+function addTerm(term, filter = false) {
+  const token = !filter && /\s/.test(term) ? `"${term.replace(/"/g, '')}"` : term;
   const q = $('q').value.trim();
-  const terms = q ? q.split(/\s+/) : [];
+  const terms = q ? splitTerms(q) : [];
   if (!terms.includes(token)) terms.push(token);
   $('q').value = terms.join(' ');
+  // 大きく表示しているときは、絞り込んだ一覧が見えるように閉じる
+  closeViewer();
   if (currentMode() === 'regex') {
     setMode('all');
-    toast('絞り込みの条件は正規表現の検索では使えないので、「すべての語」に切り替えました');
+    toast(filter ? '絞り込みの条件は正規表現の検索では使えないので、「すべての語」に切り替えました'
+      : '語を足したので、「すべての語」の検索に切り替えました');
   }
   setListView('statements');
   runSearch();
@@ -270,6 +285,7 @@ function scheduleSearch(delay = 150) {
 async function runSearch() {
   clearTimeout(searchTimer);
   saveHash();
+  renderActiveFilters();
   if (!ui.generation) {
     renderEmpty();
     return;
@@ -336,6 +352,7 @@ function setListView(view) {
   $('impact').hidden = view !== 'impact' || !ui.generation;
   $('sort-label').hidden = !statements;
   $('export-btn').title = EXPORT_TITLE[view];
+  $('list-guide-text').textContent = LIST_GUIDE[view];
   if (!statements) {
     $('results').hidden = true;
     $('results-empty').hidden = true;
@@ -387,12 +404,14 @@ function renderTables() {
     return el('td', { class: 'num' }, el('button', {
       type: 'button', class: 'count op-' + label, text: String(n),
       title: `${row.name} を${opsTitle(label)}文 ${n} 件に絞り込む（${kind}:${row.name}）`,
+      act: { kind: 'table', name: row.name, click: kind },
       onclick: () => addFilter(kind, row.name),
     }));
   };
   $('crud-body').replaceChildren(...rows.map((row) => el('tr', {},
     el('td', { class: 'name' }, el('button', {
       type: 'button', class: 'tname-btn mono', text: row.name, title: `${row.name} を使う文に絞り込む（table:${row.name}）`,
+      act: { kind: 'table', name: row.name, click: 'table' },
       onclick: () => addFilter('table', row.name),
     })),
     ...OPS.map(([k, label, kind]) => cell(row, k, label, kind)),
@@ -440,7 +459,10 @@ function renderColumns() {
       el('button', { type: 'button', class: 'linkish', text: 'その文を見る', onclick: () => addFilter('parse', 'ng') }));
   }
   if (r.rows.some((row) => row.name.startsWith('?.'))) {
-    summary.append(el('br'), '「?.列」は、FROM と JOIN にテーブルなどを 2 つ以上書いた SELECT で、テーブルを付けずに書いた列です。');
+    summary.append(el('br'), '「?.列」は、どのテーブルの列かが決まらない列です（FROM と JOIN にテーブルなどを 2 つ以上書いた SELECT で、テーブルを付けずに書いた列など）。');
+  }
+  if (r.rows.some((row) => row.name.endsWith('.*'))) {
+    summary.append(el('br'), '「テーブル.*」は、SELECT * や列を書かない INSERT で、テーブルのすべての列を読み書きすることを表します。');
   }
   const f = $('colview-filter').value.trim().toLowerCase();
   const { key, desc } = ui.colSort;
@@ -453,20 +475,29 @@ function renderColumns() {
     th.setAttribute('aria-sort', th.dataset.sort === key ? (desc ? 'descending' : 'ascending') : 'none');
   }
   const shown = CLAUSES.filter(([k]) => k !== 'OTHER');
+  const rowClauses = (row) => shown.filter(([k]) => row[k.toLowerCase()]).map(([k]) => k);
   const cell = (row, clause, label, kind) => {
     const n = row[clause.toLowerCase()];
     if (!n) return el('td', { class: 'num zero', text: '' });
     const value = columnFilterValue(row.name);
+    // テーブル.* の条件は、そのテーブルの列を名前で書いた文にも一致するので、件数は表の数と合わないことがある
+    const title = row.name.endsWith('.*')
+      ? `${withParticle(label, 'に')} ${row.name.slice(0, -2)} のどれかの列を書いた文に絞り込む（${kind}:${value}）`
+      : `${withParticle(label, 'に')} ${row.name} を書いた文 ${n} 件に絞り込む（${kind}:${value}）`;
     return el('td', { class: 'num' }, el('button', {
       type: 'button', class: 'count clause', text: String(n),
-      title: `${withParticle(label, 'に')} ${row.name} を書いた文 ${n} 件に絞り込む（${kind}:${value}）`,
+      title,
+      act: { kind: 'col', name: row.name, clauses: rowClauses(row), click: kind },
       onclick: () => addFilter(kind, value),
     }));
   };
   $('colview-body').replaceChildren(...rows.map((row) => el('tr', {},
     el('td', { class: 'name' }, el('button', {
       type: 'button', class: 'tname-btn mono', text: row.name,
-      title: `${row.name} を使う文に絞り込む（col:${columnFilterValue(row.name)}）`,
+      title: row.name.endsWith('.*')
+        ? `${row.name.slice(0, -2)} のどれかの列を使う文に絞り込む（col:${row.name}）`
+        : `${row.name} を使う文に絞り込む（col:${columnFilterValue(row.name)}）`,
+      act: { kind: 'col', name: row.name, clauses: rowClauses(row), click: 'col' },
       onclick: () => addFilter('col', columnFilterValue(row.name)),
     })),
     ...shown.map(([k, label, kind]) => cell(row, k, label, kind)),
@@ -659,8 +690,9 @@ function impactViaBadge(via) {
 function impactMethodButton(m, line) {
   return el('button', {
     type: 'button', class: 'imp-method mono', text: m.name,
-    'data-tip': `${m.type}\n${m.file}:${line || m.line}\n押すと、このファイルを開きます（設定でエディタのコマンドを指定していれば、この行を開きます）。`,
-    onclick: (e) => { e.preventDefault(); e.stopPropagation(); openMethod(m.id, line); },
+    'data-tip': `${m.type}\n${m.file}:${line || m.line}\n押すと、このファイルのこの行を表示します。`,
+    act: { kind: 'method', id: m.id, name: m.name, path: normPath(m.file), line: line || m.line, click: 'show' },
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); showSource({ method: m.id, line: line || '' }); },
   });
 }
 
@@ -673,7 +705,8 @@ function shortStatementId(fullId) {
 function impactStatementButton(s) {
   return el('button', {
     type: 'button', class: 'imp-stmt',
-    'data-tip': `${s.fullId}\n${s.file}:${s.line}\n押すと、この文を右に表示します。`,
+    'data-tip': `${s.fullId}\n${s.file}:${s.line}\n押すと、この文を「SQL」のタブに表示します。`,
+    act: { kind: 'statement', idx: s.idx, fullId: s.fullId, path: s.file, click: 'show' },
     onclick: (e) => { e.preventDefault(); e.stopPropagation(); select(s.idx); },
   }, el('span', { class: 'badge t-' + s.type, text: s.type }), el('span', { class: 'mono', text: ' ' + shortStatementId(s.fullId) }));
 }
@@ -725,15 +758,6 @@ function impactMethodTree(r, id, line, ancestors, alternatives) {
   return node;
 }
 
-async function openMethod(id, line) {
-  try {
-    await api('open', { method: id, line: line || '', gen: ui.generation }, 'POST');
-    toast('ファイルを開きました');
-  } catch (e) {
-    toast(e.status === 409 ? '読み込み直したので、影響範囲を調べ直してください。' : e.message, true);
-  }
-}
-
 /** 影響範囲を Markdown にする。Issue やレビューのコメントに貼る */
 function impactMarkdown(r) {
   const q = ui.impactQuery || {};
@@ -781,13 +805,12 @@ async function ensureSchema() {
   }
   ui.schema = r;
   $('schema-tables').replaceChildren(...r.tables.map((t) => el('option', { value: t.name })));
-  fillColumnList();
 }
 
-/** 列の候補を、「条件を組み立てる」で入れたテーブルの列にする。テーブルが空なら、すべての列 */
-function fillColumnList() {
+/** 列の候補を、そのテーブルの列にする。テーブルが空なら、すべての列 */
+function fillColumnList(tableName) {
   if (!ui.schema) return;
-  const table = $('b-table').value.trim().toLowerCase();
+  const table = (tableName || '').trim().toLowerCase();
   const names = new Set();
   for (const t of ui.schema.tables) {
     const n = t.name.toLowerCase();
@@ -796,135 +819,373 @@ function fillColumnList() {
   $('schema-columns').replaceChildren(...[...names].sort().slice(0, 3000).map((c) => el('option', { value: c })));
 }
 
-function builderTarget() {
-  const b = $('b-target').querySelector('[aria-checked="true"]');
-  return b ? b.dataset.target : 'col';
-}
-
-function setBuilderTarget(target) {
-  for (const b of $('b-target').querySelectorAll('button')) {
-    b.setAttribute('aria-checked', String(b.dataset.target === target));
+/** 検索欄の入力を語に分ける。区切り方は SearchQuery#tokenize と同じで、"..." の中の空白では区切らない */
+function splitTerms(q) {
+  const terms = [];
+  let cur = '';
+  let quoted = false;
+  for (const c of q) {
+    if (c === '"') quoted = !quoted;
+    if (/\s/.test(c) && !quoted) {
+      if (cur) terms.push(cur);
+      cur = '';
+    } else {
+      cur += c;
+    }
   }
-  $('b-col-field').hidden = target !== 'col';
-  $('b-clauses').hidden = target !== 'col';
-  $('b-ops').hidden = target !== 'table';
-  updateBuilder();
+  if (cur) terms.push(cur);
+  return terms;
 }
 
-/** 選んだ内容から、検索欄に足す条件を作る。作れなければ null */
-function builderCondition() {
-  const table = $('b-table').value.trim();
-  const negate = $('b-negate').checked;
-  if (builderTarget() === 'table') {
+const TABLE_OPS = ['table', 'select', 'insert', 'update', 'delete'];
+const CLAUSE_KEYS = ['where', 'join', 'having', 'selcol', 'group', 'order', 'set', 'value'];
+const CLAUSE_ALIASES = { groupby: 'group', orderby: 'order' };
+const CLAUSE_NAMES = { where: 'WHERE', join: 'JOIN', having: 'HAVING', selcol: 'SELECT', group: 'GROUP BY', order: 'ORDER BY', set: 'SET', value: 'SET の右辺・VALUES' };
+const OP_PHRASES = { table: 'を使う', select: 'を読む', insert: 'に行を作る', update: 'を更新する', delete: 'から行を削除する' };
+
+/**
+ * 検索欄の 1 つの語を、「条件を組み立てる」の 1 行の条件にする。
+ * テーブルと列の条件でなければ（検索語や source: など）、null
+ */
+function parseCondition(term) {
+  const negate = term.startsWith('-') && term.length > 1;
+  const t = negate ? term.slice(1) : term;
+  const colon = t.indexOf(':');
+  if (colon <= 0 || colon === t.length - 1) return null;
+  const kind = t.slice(0, colon).toLowerCase();
+  const value = t.slice(colon + 1).replace(/^"(.*)"$/, '$1');
+  if (!value) return null;
+  if (TABLE_OPS.includes(kind)) return { target: 'table', table: value, col: '', clauses: [], op: kind, negate };
+  let clauses;
+  if (kind === 'col' || kind === 'column') clauses = [];
+  else if (kind === 'cond') clauses = ['where', 'join', 'having'];
+  else if (kind.startsWith('col@') || kind.startsWith('column@')) {
+    // col@cond,order のように cond も並べられる
+    clauses = [...new Set(kind.slice(kind.indexOf('@') + 1).split(',').map((k) => k.trim())
+      .flatMap((k) => (k === 'cond' ? ['where', 'join', 'having'] : [CLAUSE_ALIASES[k] || k])))];
+    if (!clauses.every((k) => CLAUSE_KEYS.includes(k))) return null;
+  } else if (CLAUSE_KEYS.includes(CLAUSE_ALIASES[kind] || kind)) clauses = [CLAUSE_ALIASES[kind] || kind];
+  else return null;
+  const names = splitTableColumn(value);
+  if (!names) return null;
+  return { target: 'col', ...names, clauses, op: 'table', negate };
+}
+
+/**
+ * 列の条件の値を、テーブルの欄と列の欄に分ける。| で区切った値は、
+ * テーブルと列のすべての組み合わせ（a.x|a.y|b.x|b.y）のときだけ「a|b」と「x|y」に分けられる。分けられなければ null
+ */
+function splitTableColumn(value) {
+  const parts = value.split('|').map((v) => v.trim()).filter((v) => v);
+  if (parts.length === 0) return null;
+  if (parts.every((v) => !v.includes('.'))) return { table: '', col: parts.join('|') };
+  if (!parts.every((v) => v.includes('.'))) return null;
+  const pairs = parts.map((v) => [v.slice(0, v.lastIndexOf('.')), v.slice(v.lastIndexOf('.') + 1)]);
+  const tables = [...new Set(pairs.map(([t]) => t))];
+  const cols = [...new Set(pairs.map(([, c]) => c))];
+  const all = new Set(parts);
+  if (all.size !== tables.length * cols.length || !tables.every((t) => cols.every((c) => all.has(`${t}.${c}`)))) return null;
+  if (tables.some((t) => !t) || (cols.length > 1 && cols.includes('*'))) return null;
+  return { table: tables.join('|'), col: cols.length === 1 && cols[0] === '*' ? '' : cols.join('|') };
+}
+
+/** テーブルの欄と列の欄から、列の条件の値を作る。| で区切ったときは、すべての組み合わせを並べる */
+function joinTableColumn(table, col) {
+  const split = (v) => v.split('|').map((x) => x.trim()).filter((x) => x);
+  const tables = split(table);
+  const cols = split(col);
+  if (tables.length === 0) return cols.join('|');
+  return tables.flatMap((t) => (cols.length ? cols : ['*']).map((c) => `${t}.${c}`)).join('|');
+}
+
+/** 1 行の条件を、検索欄に書く語にする。テーブルも列も無ければ null */
+function conditionToken(c) {
+  const table = c.table.trim();
+  let kind;
+  let value;
+  if (c.target === 'table') {
     if (!table) return null;
-    const op = document.querySelector('input[name="b-op"]:checked').value;
-    return { kind: op, value: table, negate };
+    kind = c.op;
+    value = table;
+  } else {
+    value = joinTableColumn(table, c.col);
+    if (!value) return null;
+    const ks = CLAUSE_KEYS.filter((k) => c.clauses.includes(k));
+    if (ks.length === 0) kind = 'col';
+    else if (ks.length === 1) kind = ks[0];
+    else if (ks.length === 3 && ['where', 'join', 'having'].every((k) => ks.includes(k))) kind = 'cond';
+    else kind = 'col@' + ks.join(',');
   }
-  const col = $('b-col').value.trim();
-  if (!table && !col) return null;
-  const value = table ? `${table}.${col || '*'}` : col;
-  const kinds = [...$('b-clauses').querySelectorAll('input:checked')].map((i) => i.value);
-  let kind = 'col';
-  if (kinds.length === 1) kind = kinds[0];
-  else if (kinds.length === 3 && ['where', 'join', 'having'].every((k) => kinds.includes(k))) kind = 'cond';
-  else if (kinds.length > 1) kind = 'col@' + kinds.join(',');
-  return { kind, value, negate };
+  return `${c.negate ? '-' : ''}${kind}:${/\s/.test(value) ? `"${value}"` : value}`;
 }
 
-const CLAUSE_NAMES = { where: 'WHERE', join: 'JOIN', having: 'HAVING', selcol: 'SELECT', group: 'GROUP BY', order: 'ORDER BY', set: 'SET', value: '書き込む値' };
-const OP_NAMES = { table: '使っている', select: '読む', insert: 'に行を作る', update: 'を更新する', delete: 'から行を削除する' };
-
-/** 選んだ内容を、探す文の説明にする */
-function builderSummary() {
-  const table = $('b-table').value.trim();
-  const neg = $('b-negate').checked;
-  if (builderTarget() === 'table') {
-    if (!table) return '';
-    const op = document.querySelector('input[name="b-op"]:checked').value;
-    const verb = op === 'table' ? 'テーブルを使っている' : op === 'select' ? 'テーブルを読む' : `テーブル${OP_NAMES[op]}`;
-    return `${table} ${verb}文${neg ? 'を除いた、残りの文' : ''}を探します。`;
+/** 1 行の条件の説明（例: 「users テーブルを更新する」）。条件が無ければ空 */
+function describeCondition(c) {
+  // users|accounts は「users か accounts」と読む
+  const table = c.table.trim().split('|').join(' か ');
+  if (c.target === 'table') {
+    return table ? `${table} テーブル${OP_PHRASES[c.op]}` : '';
   }
-  const col = $('b-col').value.trim();
+  const col = c.col.trim().split('|').join(' か ');
   if (!table && !col) return '';
   const target = table ? `${table} テーブルの${col ? ` ${col} 列` : 'どれかの列'}` : `${col} 列`;
-  const kinds = [...$('b-clauses').querySelectorAll('input:checked')].map((i) => CLAUSE_NAMES[i.value]);
-  const where = kinds.length === 0 ? '' : kinds.length === 1 ? withParticle(kinds[0], 'で') : `${kinds.join('・')} のどれかで`;
-  const space = /^[A-Za-z]/.test(where) ? ' ' : '';
-  return `${target}を${space}${where}使っている文${neg ? 'を除いた、残りの文' : ''}を探します。`;
+  const ks = CLAUSE_KEYS.filter((k) => c.clauses.includes(k)).map((k) => CLAUSE_NAMES[k]);
+  const where = ks.length === 0 ? '' : ks.length === 1 ? withParticle(ks[0], 'で') : `${ks.join('・')} のどれかで`;
+  return `${target}を${/^[A-Za-z]/.test(where) ? ' ' : ''}${where}使う`;
 }
 
 /** 読み込んだ文に出てこないテーブルや列を入れたときの知らせ。なければ空 */
-function builderSchemaHint() {
+function conditionSchemaHint(c) {
   if (!ui.schema) return '';
-  const table = $('b-table').value.trim().toLowerCase();
-  const col = builderTarget() === 'col' ? $('b-col').value.trim().toLowerCase() : '';
+  const tableIn = c.table.trim();
+  const colIn = c.target === 'col' ? c.col.trim() : '';
+  // ワイルドカードや | を含む名前は、候補と比べない
+  if (/[*?|]/.test(tableIn + colIn)) return '';
+  const table = tableIn.toLowerCase();
   const tables = ui.schema.tables.filter((t) => {
     const n = t.name.toLowerCase();
     return !table || n === table || n.endsWith('.' + table);
   });
-  if (table && tables.length === 0) return `読み込んだ文に、テーブル ${$('b-table').value.trim()} は出てきません。`;
-  if (col && !tables.some((t) => t.columns.some((c) => c.toLowerCase() === col))) {
-    return table
-      ? `読み込んだ文に、テーブル ${$('b-table').value.trim()} の列 ${$('b-col').value.trim()} は出てきません。`
-      : `読み込んだ文に、列 ${$('b-col').value.trim()} は出てきません。`;
+  if (table && tables.length === 0) return `読み込んだ文に、テーブル ${tableIn} は出てきません。`;
+  if (colIn && !tables.some((t) => t.columns.some((x) => x.toLowerCase() === colIn.toLowerCase()))) {
+    return tableIn ? `読み込んだ文に、テーブル ${tableIn} の列 ${colIn} は出てきません。` : `読み込んだ文に、列 ${colIn} は出てきません。`;
   }
   return '';
 }
 
-/** 条件を検索欄に書く形にする */
-function builderToken(c) {
-  return `${c.negate ? '-' : ''}${c.kind}:${/\s/.test(c.value) ? `"${c.value}"` : c.value}`;
+function newCondition() {
+  return { target: 'col', table: '', col: '', clauses: [], op: 'table', negate: false };
+}
+
+/** ダイアログを開いたときの検索欄を、組み立てる条件と、そのまま残す語に分ける */
+function splitQuery(q) {
+  const conditions = [];
+  const kept = [];
+  for (const term of splitTerms(q)) {
+    const c = parseCondition(term);
+    if (c) conditions.push(c);
+    else kept.push(term);
+  }
+  return { conditions, kept };
+}
+
+function renderBuilderRows() {
+  const list = $('b-rows');
+  list.replaceChildren(...ui.builder.conditions.map((c, i) => builderRow(c, i)));
+  $('b-add-row').disabled = ui.builder.conditions.length >= 10;
+}
+
+/** 1 行の条件の入力欄を作る。入力した値は、その行の条件の値に入れる */
+function builderRow(c, i) {
+  const li = $('b-row-template').content.firstElementChild.cloneNode(true);
+  const q = (sel) => li.querySelector(sel);
+  q('.b-num').textContent = `条件 ${i + 1}`;
+  for (const b of li.querySelectorAll('.b-target button')) {
+    b.setAttribute('aria-checked', String(b.dataset.target === c.target));
+    b.addEventListener('click', () => {
+      c.target = b.dataset.target;
+      renderBuilderRows();
+      updateBuilder();
+      $('b-rows').children[i].querySelector('.b-table').focus();
+    });
+  }
+  q('.b-col-field').hidden = c.target !== 'col';
+  q('.b-clauses').hidden = c.target !== 'col';
+  q('.b-ops').hidden = c.target !== 'table';
+  q('.b-table').value = c.table;
+  q('.b-col').value = c.col;
+  q('.b-negate').checked = c.negate;
+  q('.b-table').addEventListener('input', (e) => { c.table = e.target.value; updateBuilder(); });
+  q('.b-col').addEventListener('input', (e) => { c.col = e.target.value; updateBuilder(); });
+  // 列の候補を、この行のテーブルの列にする
+  q('.b-col').addEventListener('focus', () => fillColumnList(c.table));
+  q('.b-negate').addEventListener('change', (e) => { c.negate = e.target.checked; updateBuilder(); });
+  for (const box of li.querySelectorAll('.b-clauses input')) {
+    box.checked = c.clauses.includes(box.value);
+    box.addEventListener('change', () => {
+      c.clauses = [...li.querySelectorAll('.b-clauses input:checked')].map((x) => x.value);
+      updateBuilder();
+    });
+  }
+  for (const r of li.querySelectorAll('.b-ops input')) {
+    r.name = `b-op-${i}`;
+    r.checked = r.value === c.op;
+    r.addEventListener('change', () => { c.op = r.value; updateBuilder(); });
+  }
+  q('.b-remove').addEventListener('click', () => {
+    ui.builder.conditions.splice(i, 1);
+    if (ui.builder.conditions.length === 0) ui.builder.conditions.push(newCondition());
+    renderBuilderRows();
+    updateBuilder();
+  });
+  return li;
+}
+
+/** 組み立てた条件から、検索欄に入れる文字列を作る */
+function builderQuery() {
+  const tokens = ui.builder.conditions.map(conditionToken).filter((t) => t);
+  return [...ui.builder.kept, ...new Set(tokens)].join(' ');
 }
 
 let builderCountTimer = null;
 let builderCountSeq = 0;
 
 function updateBuilder() {
-  $('b-summary').textContent = builderSummary();
-  const c = builderCondition();
-  $('b-out').textContent = c ? builderToken(c) : '';
-  $('b-add').disabled = !c;
-  $('b-hint').textContent = !c
-    ? (builderTarget() === 'table' ? 'テーブルの名前を入れてください。' : 'テーブルか列の名前を入れてください。')
-    : builderSchemaHint();
+  const rows = $('b-rows').children;
+  ui.builder.conditions.forEach((c, i) => {
+    const li = rows[i];
+    if (!li) return;
+    const desc = describeCondition(c);
+    li.querySelector('.b-desc').textContent = !desc ? (c.target === 'table' ? 'テーブルの名前を入れてください。' : 'テーブルか列の名前を入れてください。')
+      : c.negate ? `${desc}文を除く` : `${desc}文`;
+    li.querySelector('.b-row-result').classList.toggle('empty-cond', !desc);
+    li.querySelector('.b-row-hint').textContent = desc ? conditionSchemaHint(c) : '';
+    li.querySelector('.b-row-count').textContent = '';
+  });
+  const kept = ui.builder.kept;
+  $('b-keep').textContent = kept.length ? `検索欄の ${kept.join(' ')} はそのまま残し、合わせて探します。` : '';
+  const q = builderQuery();
+  $('b-out').textContent = q || '（空）';
   clearTimeout(builderCountTimer);
   const seq = ++builderCountSeq;
-  if (!c || !ui.generation) {
+  if (!ui.generation) {
     $('b-count').textContent = '';
     return;
   }
   $('b-count').textContent = '当てはまる文を数えています…';
-  builderCountTimer = setTimeout(() => countBuilder(c, seq), 250);
+  builderCountTimer = setTimeout(() => countBuilder(seq), 250);
 }
 
-/** 組み立てた条件に当てはまる文の数と、今の検索欄と合わせたときの数を表示する */
-async function countBuilder(c, seq) {
-  const token = builderToken(c);
-  const q = $('q').value.trim();
+/** 条件ごとの文の数と、すべての条件に合う文の数を表示する */
+async function countBuilder(seq) {
   const base = { ...searchParams(), mode: currentMode() === 'regex' ? 'all' : currentMode(), limit: 0 };
+  const conditions = ui.builder.conditions;
   try {
-    const alone = await api('search', { ...base, q: token });
-    const both = q && !q.split(/\s+/).includes(token) ? await api('search', { ...base, q: `${q} ${token}` }) : null;
+    const each = await Promise.all(conditions.map((c) => {
+      const token = conditionToken(c);
+      return token ? api('search', { ...base, q: token }) : null;
+    }));
+    const q = builderQuery();
+    const all = await api('search', { ...base, q });
     if (seq !== builderCountSeq) return;
-    if (alone.error || (both && both.error)) {
-      $('b-count').textContent = '';
+    const rows = $('b-rows').children;
+    each.forEach((r, i) => {
+      if (!r || r.error || !rows[i]) return;
+      rows[i].querySelector('.b-row-count').textContent = conditions[i].negate ? `（除いた残り ${r.total} 件）` : `（${r.total} 件）`;
+      rows[i].querySelector('.b-row-count').classList.toggle('zero', r.total === 0);
+    });
+    if (all.error) {
+      $('b-count').textContent = all.error;
+      $('b-count').classList.add('zero');
       return;
     }
-    let text = `当てはまる文: ${alone.total} 件`;
-    if (both) text += ` ／ 今の検索欄の「${q}」と合わせると ${both.total} 件`;
-    $('b-count').textContent = text;
-    $('b-count').classList.toggle('zero', (both || alone).total === 0);
+    const filled = conditions.filter((c) => conditionToken(c)).length;
+    const label = !q ? 'すべての文' : filled > 1 || ui.builder.kept.length ? 'すべての条件に合う文' : '条件に合う文';
+    $('b-count').textContent = `${label}: ${all.total} 件`;
+    $('b-count').classList.toggle('zero', all.total === 0);
   } catch (e) {
     if (seq === builderCountSeq) $('b-count').textContent = '';
   }
 }
 
 function openBuilder() {
-  ensureSchema().then(() => { fillColumnList(); updateBuilder(); });
-  if (!$('b-target').querySelector('[aria-checked="true"]')) setBuilderTarget('col');
+  const { conditions, kept } = splitQuery($('q').value);
+  ui.builder = { conditions: conditions.length ? conditions : [newCondition()], kept };
+  renderBuilderRows();
   updateBuilder();
+  ensureSchema().then(updateBuilder);
   $('builder-dialog').showModal();
-  $('b-table').focus();
+  const rows = $('b-rows').children;
+  rows[rows.length - 1].querySelector('.b-table').focus();
+}
+
+function addBuilderRow() {
+  ui.builder.conditions.push(newCondition());
+  renderBuilderRows();
+  updateBuilder();
+  const rows = $('b-rows').children;
+  rows[rows.length - 1].scrollIntoView({ block: 'nearest' });
+  rows[rows.length - 1].querySelector('.b-table').focus();
+}
+
+function applyBuilder() {
+  $('q').value = builderQuery();
+  if (currentMode() === 'regex') {
+    setMode('all');
+    toast('絞り込みの条件は正規表現の検索では使えないので、「すべての語」に切り替えました');
+  }
+  setListView('statements');
+  runSearch();
+}
+
+// ---------------------------------------------------------------- 検索欄の下の、絞り込みの条件の一覧
+
+/** 検索欄にある絞り込みの条件を、検索欄の下に読める形で並べる。× で、その条件を検索欄から消す */
+function renderActiveFilters() {
+  const box = $('active-filters');
+  // 正規表現の検索では、入力の全体を正規表現として扱い、絞り込みの条件にはならない
+  const terms = currentMode() === 'regex' ? [] : splitTerms($('q').value);
+  const chips = [];
+  terms.forEach((term, i) => {
+    const c = parseCondition(term);
+    let text;
+    if (c) {
+      text = `${describeCondition(c)}文${c.negate ? 'を除く' : ''}`;
+    } else if (isFilterTerm(term)) {
+      text = describeFilter(term);
+    } else {
+      return;
+    }
+    chips.push(el('span', { class: 'fchip' + (c && c.negate ? ' neg' : ''), title: term },
+      el('button', { type: 'button', class: 'fchip-text', text, title: `${term}\nクリックすると「条件を組み立てる」で直せます`, onclick: openBuilder }),
+      el('button', {
+        type: 'button', class: 'fchip-x', 'aria-label': `${text} を消す`, title: 'この条件を消す', text: '×',
+        onclick: () => {
+          const rest = splitTerms($('q').value);
+          // 説明を作ったあとに検索欄を書き換えていたら、同じ語を探して消す
+          const at = rest[i] === term ? i : rest.indexOf(term);
+          if (at >= 0) rest.splice(at, 1);
+          $('q').value = rest.join(' ');
+          runSearch();
+        },
+      })));
+  });
+  box.hidden = chips.length === 0;
+  if (chips.length === 0) {
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren(el('span', { class: 'opt-label', text: chips.length > 1 ? 'すべてに合う文' : '絞り込み' }), ...chips);
+}
+
+/** テーブルと列の条件のほかの絞り込みの条件（source: など）の説明。説明できなければ、書いたままの語 */
+function describeFilter(term) {
+  const negate = term.startsWith('-');
+  const t = negate ? term.slice(1) : term;
+  const colon = t.indexOf(':');
+  const kind = t.slice(0, colon).toLowerCase();
+  const value = t.slice(colon + 1).replace(/^"(.*)"$/, '$1');
+  const v = value.toLowerCase();
+  const fixed = {
+    source: { xml: 'mapper XML の文', annotation: 'アノテーションの文', provider: 'Provider の文', java: 'Java に書いた文' },
+    parse: { ok: '構文解析できた文', ng: '構文解析できなかった文' },
+    called: { yes: '呼び出し元が見つかった文', no: '呼び出し元が見つからない文' },
+  };
+  let text = fixed[kind] && fixed[kind][v];
+  if (!text && kind === 'db') text = v === 'none' ? 'databaseId の無い文' : `databaseId が ${value} の文`;
+  if (!text && kind === 'file') text = `${value} のファイルの文`;
+  if (!text) return term;
+  return negate ? `${text}を除く` : text;
+}
+
+/** 絞り込みの条件（table: や source: など）の語か */
+function isFilterTerm(term) {
+  const t = term.startsWith('-') ? term.slice(1) : term;
+  const colon = t.indexOf(':');
+  if (colon <= 0 || colon === t.length - 1) return false;
+  const kind = t.slice(0, colon).toLowerCase();
+  const at = kind.indexOf('@');
+  return at >= 0 ? ['col', 'column'].includes(kind.slice(0, at)) : FILTER_KINDS.has(kind);
 }
 
 function renderResults(r) {
@@ -944,7 +1205,10 @@ function renderResults(r) {
     const full = (h.namespace ? h.namespace + '.' : '') + h.id;
     const shortNs = h.namespace ? h.namespace.slice(h.namespace.lastIndexOf('.') + 1) : '';
     const fileName = h.file.split(/[\\/]/).pop();
-    return el('li', { 'data-idx': h.idx, class: h.idx === ui.selectedIdx ? 'selected' : '', onclick: () => select(h.idx) },
+    return el('li', {
+      'data-idx': h.idx, class: h.idx === ui.selectedIdx ? 'selected' : '', onclick: () => select(h.idx),
+      act: { kind: 'statement', idx: h.idx, fullId: full, path: h.file, click: 'show', inList: true },
+    },
       el('div', { class: 'r1' },
         el('span', { class: 'badge t-' + h.type, text: h.type }),
         el('span', { class: 'rid', title: full },
@@ -980,27 +1244,9 @@ const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', '
  * 区切り方は SearchQuery#tokenize と同じで、"..." の中の空白では区切らない
  */
 function includeTerms(q) {
-  const terms = [];
-  let cur = '';
-  let quoted = false;
-  for (const c of q) {
-    if (c === '"') quoted = !quoted;
-    if (/\s/.test(c) && !quoted) {
-      if (cur) terms.push(cur);
-      cur = '';
-    } else {
-      cur += c;
-    }
-  }
-  if (cur) terms.push(cur);
-  return terms.filter((t) => {
+  return splitTerms(q).filter((t) => {
     if (t.startsWith('-') && t.length > 1) return false;
-    const colon = t.indexOf(':');
-    if (colon > 0 && colon < t.length - 1) {
-      const kind = t.slice(0, colon).toLowerCase();
-      const at = kind.indexOf('@');
-      if (at >= 0 ? ['col', 'column'].includes(kind.slice(0, at)) : FILTER_KINDS.has(kind)) return false;
-    }
+    if (isFilterTerm(t)) return false;
     return t.replace(/^"|"$/g, '').trim() !== '';
   });
 }
@@ -1074,6 +1320,7 @@ function renderEmpty() {
 
 function select(idx) {
   ui.selectedIdx = idx;
+  switchPane('sql');
   for (const li of $('results').children) {
     li.classList.toggle('selected', Number(li.dataset.idx) === idx);
   }
@@ -1130,6 +1377,7 @@ function showDetail(d) {
   badge.textContent = d.type;
   badge.className = 'badge t-' + d.type;
   $('d-id').textContent = d.fullId;
+  $('d-id').actTarget = { kind: 'statement', idx: ui.selectedIdx, fullId: d.fullId, path: d.relativePath };
   $('d-source').textContent = d.sourceLabel;
   $('d-source').className = 'tag src-' + d.source;
   $('d-db').hidden = !d.databaseId;
@@ -1165,22 +1413,46 @@ function renderAnalysis(d) {
   if (a.columns.length) {
     parts.push(el('details', { class: 'cols' },
       el('summary', { text: `参照する列（${a.columns.length}）` }),
-      el('div', { class: 'col-list mono' }, ...a.columns.map((c) => {
-        const where = c.clauses.map((k) => CLAUSE_LABEL[k] || k).join('・');
-        const go = () => addFilter('col', columnFilterValue(c.name));
-        return el('span', {
-          class: 'col', role: 'button', tabindex: '0',
-          title: `${withParticle(where, 'に')}書いた列\nクリックすると、この列を使う文に絞り込みます`,
-          onclick: go,
-          onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
-        }, c.name, el('span', { class: 'clauses', text: where }));
-      }))));
+      // 1 行に 1 つの列を置き、右にその列を書いた句を並べる
+      el('div', { class: 'col-list' },
+        el('span', { class: 'col-h', text: '列' }), el('span', { class: 'col-h', text: '書いた句' }),
+        ...a.columns.flatMap((c) => {
+          const names = c.clauses.map((k) => COLUMN_CLAUSE_NAMES[k] || CLAUSE_LABEL[k] || k);
+          const go = () => addFilter('col', columnFilterValue(c.name));
+          const act = { kind: 'col', name: c.name, clauses: c.clauses };
+          return [
+            el('span', {
+              class: 'col mono', role: 'button', tabindex: '0', text: c.name,
+              title: 'クリックすると、この列を使う文に絞り込みます',
+              act: { ...act, click: 'col' },
+              onclick: go,
+              onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
+            }),
+            el('span', { class: 'col-clauses' }, ...c.clauses.map((k, i) => clauseTag(c, k, names[i], act))),
+          ];
+        }))));
   }
   parts.push(renderCallers(d));
   if (d.notes.length) {
     parts.push(el('ul', { class: 'notes' }, ...d.notes.map((n) => el('li', { text: n }))));
   }
   box.replaceChildren(...parts);
+}
+
+/** 詳細の「参照する列」の句の札。押すと、その句にその列を書いた文に絞り込む（「その他」の句は押せない） */
+function clauseTag(c, clause, name, act) {
+  const entry = CLAUSES.find(([k]) => k === clause);
+  const kind = entry && entry[2];
+  if (!kind) return el('span', { class: 'clause-tag', text: name, act });
+  const value = columnFilterValue(c.name);
+  const go = () => addFilter(kind, value);
+  return el('span', {
+    class: 'clause-tag', role: 'button', tabindex: '0', text: name,
+    title: `クリックすると、${withParticle(name, 'に')} ${c.name} を書いた文に絞り込みます`,
+    act: { ...act, click: kind },
+    onclick: go,
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
+  });
 }
 
 function currentText() {
@@ -1354,15 +1626,21 @@ function fileCountText(n) {
   return n.hits === n.total ? `文 ${n.total} 件` : `検索に一致した文 ${n.hits} 件 / 文 ${n.total} 件`;
 }
 
+// ファイルの一覧の印の字。無い拡張子は、拡張子の最初の字にする
+const FILE_ICON = { xml: 'X', java: 'J', properties: 'P' };
+
 function renderFileTree() {
   const tree = $('file-tree');
   const filter = $('files-filter').value.trim().toLowerCase();
   const hitsOnly = $('files-hits-only').checked;
-  const files = ui.files.filter((f) => (!filter || f.path.toLowerCase().includes(filter)) && (!hitsOnly || f.hits > 0));
+  const sqlOnly = $('files-sql-only').checked;
+  const files = ui.files.filter((f) => (!filter || f.path.toLowerCase().includes(filter))
+    && (!hitsOnly || f.hits > 0) && (!sqlOnly || f.total > 0));
   const rows = [];
-  const filterBtn = (path, what) => el('button', {
+  const filterBtn = (path, what, rowAct) => el('button', {
     type: 'button', class: 'ft-filter',
     'data-tip': `${what}の文だけを、一覧に出します。`, 'data-tip-ex': `file:${path}`,
+    act: { ...rowAct, click: 'filter' },
     onclick: (e) => { e.stopPropagation(); addFilter('file', path); },
   }, '絞り込む');
   // CSP で style 属性は使えないので、字下げの深さはスクリプトから入れる
@@ -1383,44 +1661,53 @@ function renderFileTree() {
         localStorage.setItem('closedFolders', JSON.stringify([...ui.closedFolders]));
         renderFileTree();
       };
+      const folderAct = { kind: 'folder', path: d.path, open, toggle, click: 'toggle' };
       rows.push(indent(el('li', {
-        class: 'ft-row folder' + (d.hits ? '' : ' none'), role: 'treeitem', tabindex: '-1',
+        class: 'ft-row folder' + (d.hits ? '' : ' none') + (d.total ? '' : ' nosql'), role: 'treeitem', tabindex: '-1', act: folderAct,
         'aria-expanded': String(open), 'data-key': 'd:' + d.path,
-        'data-tip': `${d.path}\n${fileCountText(d)}`,
+        'data-tip': `${d.path}\n${d.total ? fileCountText(d) : 'SQL を書いたファイルはありません'}`,
         onclick: toggle,
       }, el('span', { class: 'ft-caret', text: open ? '▾' : '▸' }),
       el('span', { class: 'ft-name', text: d.name }),
-      filterBtn(d.path, 'このフォルダの下のファイル'),
-      el('span', { class: 'ft-count', text: String(d.hits) })), depth));
+      d.total ? filterBtn(d.path, 'このフォルダの下のファイル', folderAct) : null,
+      el('span', { class: 'ft-count', text: d.total ? String(d.hits) : '' })), depth));
       if (open) walk(d, depth + 1);
     }
     const sorted = [...dir.files].sort((a, b) => nameCollator.compare(a.name, b.name));
     for (const f of sorted) {
       const ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+      const sql = f.total > 0;
+      const fileAct = { kind: 'file', path: f.path, sql, click: 'show' };
+      // SQL を書いたファイルは、色の付いた印と文の数で見分けられるようにする
       rows.push(indent(el('li', {
-        class: 'ft-row file' + (f.hits ? '' : ' none'), role: 'treeitem', tabindex: '-1',
+        act: fileAct,
+        class: 'ft-row file' + (sql ? ' sql' : ' nosql') + (f.hits || !sql ? '' : ' none'), role: 'treeitem', tabindex: '-1',
         'data-path': f.path, 'data-key': 'f:' + f.path,
-        'data-tip': `${f.path}\n${fileCountText(f)}\n押すと、ファイルの全体を右に表示します。`,
-        onclick: () => showFile(f.path),
-      }, el('span', { class: 'ft-icon ft-' + ext, text: ext === 'xml' ? 'X' : 'J' }),
+        'data-tip': sql
+          ? `${f.path}\n${fileCountText(f)}\n押すと、ファイルの全体を右の「SQL」のタブに表示します。`
+          : `${f.path}\nSQL を書いた文はありません。\n押すと、ファイルを右の「ソース」のタブに表示します。`,
+        onclick: () => (sql ? showFile(f.path) : showSource({ path: f.path, line: 1 })),
+      }, el('span', { class: 'ft-icon ft-' + ext, text: (FILE_ICON[ext] || ext.charAt(0)).toUpperCase() }),
       el('span', { class: 'ft-name', text: f.name }),
-      filterBtn(f.path, 'このファイル'),
-      el('span', { class: 'ft-count', text: String(f.hits) })), depth));
+      sql ? filterBtn(f.path, 'このファイル', fileAct) : null,
+      el('span', { class: 'ft-count', text: sql ? String(f.hits) : '' })), depth));
     }
   };
   walk(buildFileTree(files), 0);
   if (rows.length === 0) {
     rows.push(el('li', { class: 'ft-empty', text: !ui.generation
-      ? 'フォルダを読み込むと、文のあるファイルを表示します。'
-      : (filter || hitsOnly ? '条件に合うファイルがありません。' : '文のあるファイルがありません。') }));
+      ? 'フォルダを読み込むと、読み込んだファイルを表示します。'
+      : (filter || hitsOnly || sqlOnly ? '条件に合うファイルがありません。' : 'ファイルがありません。') }));
   }
   // 描き直す前にフォーカスのあった行に、描き直したあともフォーカスを置く
   const focusedKey = tree.contains(document.activeElement) && document.activeElement.dataset
     ? document.activeElement.dataset.key : null;
   tree.replaceChildren(...rows);
   const hitFiles = ui.files.filter((f) => f.hits > 0).length;
-  $('files-summary').textContent = ui.generation ? `${hitFiles} / ${ui.files.length}` : '';
-  $('files-summary').dataset.tip = ui.generation ? `検索に一致した文のあるファイル ${hitFiles} 個 / 文のあるファイル ${ui.files.length} 個` : '';
+  const sqlFiles = ui.files.filter((f) => f.total > 0).length;
+  $('files-summary').textContent = ui.generation ? `${hitFiles} / ${sqlFiles}` : '';
+  $('files-summary').dataset.tip = ui.generation
+    ? `検索に一致した文のあるファイル ${hitFiles} 個 / SQL を書いたファイル ${sqlFiles} 個（読み込んだファイルは全部で ${ui.files.length} 個）` : '';
   markCurrentFile();
   const focused = focusedKey && [...tree.querySelectorAll('.ft-row')].find((li) => li.dataset.key === focusedKey);
   if (focused) {
@@ -1431,7 +1718,7 @@ function renderFileTree() {
 
 /** 右に表示している文のファイルに、一覧で印を付ける */
 function markCurrentFile() {
-  const path = ui.detail ? normPath(ui.detail.relativePath) : null;
+  const path = ui.pane === 'source' && ui.src ? ui.src.path : ui.detail ? normPath(ui.detail.relativePath) : null;
   const tree = $('file-tree');
   for (const li of tree.querySelectorAll('.ft-row.file')) {
     li.classList.toggle('current', li.dataset.path === path);
@@ -1503,17 +1790,23 @@ function initFilesPane() {
   const setShown = (shown) => {
     $('files-pane').hidden = !shown;
     $('files-splitter').hidden = !shown;
-    $('files-toggle').setAttribute('aria-pressed', String(shown));
+    $('files-toggle').hidden = shown;
     localStorage.setItem('filesShown', shown ? '1' : '0');
   };
   setShown(localStorage.getItem('filesShown') !== '0');
   $('files-toggle').addEventListener('click', () => {
-    setShown($('files-pane').hidden);
+    setShown(true);
     loadFiles();
   });
+  $('files-hide').addEventListener('click', () => setShown(false));
   $('files-filter').addEventListener('input', renderFileTree);
   $('file-tree').addEventListener('keydown', fileTreeKeydown);
   $('files-hits-only').addEventListener('change', renderFileTree);
+  $('files-sql-only').checked = localStorage.getItem('filesSqlOnly') === '1';
+  $('files-sql-only').addEventListener('change', () => {
+    localStorage.setItem('filesSqlOnly', $('files-sql-only').checked ? '1' : '0');
+    renderFileTree();
+  });
   $('files-collapse').addEventListener('click', () => {
     const all = new Set();
     const walk = (dir) => {
@@ -1548,6 +1841,988 @@ function initFilesPane() {
     splitter.addEventListener('pointerup', up, { once: true });
   });
   renderFileTree();
+}
+
+// ---------------------------------------------------------------- 右の欄のタブ（SQL とソース）
+
+/** 右の欄のタブを切り替える。name は sql か source */
+function switchPane(name) {
+  if (name === 'source' && !ui.src) return;
+  ui.pane = name;
+  for (const b of $('pane-tabs').querySelectorAll('button')) {
+    b.setAttribute('aria-selected', String(b.dataset.pane === name));
+  }
+  $('sql-pane').hidden = name !== 'sql';
+  $('source-pane').hidden = name !== 'source';
+  markCurrentFile();
+}
+
+// ---------------------------------------------------------------- ソースのタブ
+
+// Java の識別子に使う文字
+const IDENT_CHAR = /[\p{L}\p{N}_$]/u;
+// 行の中で、語の前に型が書いてあれば宣言（String name、List<User> users、final int[] ids）
+const DECL_BEFORE = /(?:^|[\s(,<])(?:final\s+)?[\p{L}_$][\p{L}\p{N}_$.]*(?:<[^()=;]*>)?(?:\[\])*\s+$/u;
+const NOT_TYPE_WORDS = new Set(['return', 'new', 'throw', 'throws', 'else', 'case', 'yield', 'assert', 'package',
+  'import', 'instanceof', 'extends', 'implements', 'permits']);
+const ASSIGN_AFTER = /^\s*(?:[-+*/%&|^]|<<|>>>?)?=(?!=)|^\s*(?:\+\+|--)/;
+const MAX_WORD_USES = 500;
+
+/**
+ * 呼び出し元や影響範囲のメソッドのファイルを、ソースのタブに色付けして表示し、その行に移る。
+ * target は /api/source と /api/open に渡す値（{ idx, caller }、{ method, line }、{ path, line } のどれか）。
+ * 表示した場所は、戻る・進むのために履歴に積む
+ */
+async function showSource(target, word = null) {
+  const r = await fetchSource(target);
+  if (!r) return;
+  saveSourceScroll();
+  ui.srcHist.splice(ui.srcPos + 1);
+  ui.srcHist.push({ path: r.path, line: r.line, word, scrollTop: null });
+  ui.srcPos = ui.srcHist.length - 1;
+  renderSource(r, ui.srcHist[ui.srcPos]);
+}
+
+/** ファイルの中身を読む。同じファイルを続けて表示するときは、読み直さない */
+async function fetchSource(target) {
+  if (target.path && ui.src && ui.src.path === target.path && ui.src.generation === ui.generation) {
+    return { ...ui.src, line: target.line || 1 };
+  }
+  try {
+    const r = await api('source', { ...target, gen: ui.generation });
+    r.generation = ui.generation;
+    r.tokens = r.lang === 'java' ? tokenizeJava(r.text) : r.lang === 'xml' ? tokenizeXml(r.text) : [];
+    r.lineStarts = [0];
+    for (let i = r.text.indexOf('\n'); i >= 0; i = r.text.indexOf('\n', i + 1)) r.lineStarts.push(i + 1);
+    return r;
+  } catch (e) {
+    toast(e.status === 409 ? '読み込み直したので、選び直してください。' : e.message, true);
+    return null;
+  }
+}
+
+/** いま表示している場所のスクロールの位置を、履歴に覚えておく */
+function saveSourceScroll() {
+  const h = ui.srcHist[ui.srcPos];
+  if (h && ui.src && h.path === ui.src.path) h.scrollTop = $('source-code').scrollTop;
+}
+
+/** 履歴の pos 番目の場所に戻る（進む） */
+async function moveSourceHistory(delta) {
+  const pos = ui.srcPos + delta;
+  const h = ui.srcHist[pos];
+  if (!h) return;
+  const r = await fetchSource({ path: h.path, line: h.line });
+  if (!r) return;
+  saveSourceScroll();
+  ui.srcPos = pos;
+  renderSource(r, h);
+}
+
+/** ファイルを表示し、h.line の行に印を付ける。h.word があれば、その語に色を付ける */
+function renderSource(r, h) {
+  ui.src = r;
+  $('source-tab').disabled = false;
+  switchPane('source');
+  const slash = r.path.lastIndexOf('/') + 1;
+  $('source-title').replaceChildren(
+    el('span', { class: 'source-dir', text: r.path.slice(0, slash) }),
+    el('span', { class: 'source-name', text: `${r.path.slice(slash)}:${h.line}` }));
+  $('source-title').title = r.file;
+  $('source-back').disabled = ui.srcPos <= 0;
+  $('source-forward').disabled = ui.srcPos >= ui.srcHist.length - 1;
+  const code = $('source-code');
+  code.classList.toggle('wrap', $('opt-wrap').checked);
+  const uses = h.word ? wordUses(r, h.word.name) : [];
+  code.replaceChildren(buildCodeLines(r.text, r.tokens, uses.map((u) => [u.s, u.e]), 1));
+  const lines = code.querySelectorAll('.line');
+  const target = lines[h.line - 1];
+  if (target) target.classList.add('target');
+  hideTip();
+  if (h.word) {
+    for (const m of lines[h.word.line - 1]?.querySelectorAll('mark') || []) m.classList.add('current');
+  }
+  renderWordPanel(r, h, uses);
+  code.scrollLeft = 0;
+  if (h.scrollTop !== null) code.scrollTop = h.scrollTop;
+  else if (target) target.scrollIntoView({ block: 'center' });
+  else code.scrollTop = 0;
+  code.focus({ preventScroll: true });
+}
+
+/** offset の文字がある行の番号（1 から） */
+function lineOf(r, offset) {
+  let lo = 0;
+  let hi = r.lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (r.lineStarts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
+}
+
+/** ファイルの中で name が出てくる場所。宣言か代入かも決める */
+function wordUses(r, name) {
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'gu');
+  const uses = [];
+  for (const m of r.text.matchAll(re)) {
+    const s = m.index;
+    const e = s + name.length;
+    const line = lineOf(r, s);
+    const lineStart = r.lineStarts[line - 1];
+    const lineEnd = line < r.lineStarts.length ? r.lineStarts[line] - 1 : r.text.length;
+    const before = r.text.slice(lineStart, s);
+    const after = r.text.slice(e, lineEnd);
+    uses.push({ s, e, line, kind: useKind(r.lang, before, after) });
+  }
+  return uses;
+}
+
+/** 語の前後の文字から、宣言（decl）か代入（assign）かを決める。どちらでもなければ空文字 */
+function useKind(lang, before, after) {
+  if (lang === 'xml') return /\bid\s*=\s*["']$/.test(before) ? 'decl' : '';
+  const trimmed = before.trimStart();
+  if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return '';
+  if (/\b(?:class|interface|enum|record)\s+$/.test(before)) return 'decl';
+  const typed = DECL_BEFORE.test(before) && !NOT_TYPE_WORDS.has(lastWord(before));
+  if (typed && /^\s*(?:[=;,:)(]|$)/.test(after) && !/^\s*==/.test(after)) return 'decl';
+  if (ASSIGN_AFTER.test(after) || /(?:\+\+|--)\s*$/.test(before)) return 'assign';
+  return '';
+}
+
+function lastWord(s) {
+  const m = s.match(/([\p{L}\p{N}_$]+)\s*$/u);
+  return m ? m[1] : '';
+}
+
+const USE_KIND_LABEL = { decl: '宣言', assign: '代入' };
+
+/** 下の欄に、語が出てくる行と定義の候補を並べる */
+function renderWordPanel(r, h, uses) {
+  $('word-hint').hidden = !!h.word;
+  $('word-body').hidden = !h.word;
+  $('word-panel').classList.toggle('open', !!h.word);
+  if (!h.word) return;
+  const { name } = h.word;
+  $('word-name').textContent = name;
+  const lineCount = new Set(uses.map((u) => u.line)).size;
+  $('word-count').textContent = `このファイルの ${lineCount} 行に出てきます`;
+  const byLine = new Map();
+  for (const u of uses) {
+    const prev = byLine.get(u.line);
+    if (!prev || (!prev.kind && u.kind)) byLine.set(u.line, u);
+  }
+  const items = [...byLine.values()].slice(0, MAX_WORD_USES).map((u) => {
+    const lineStart = r.lineStarts[u.line - 1];
+    const lineEnd = u.line < r.lineStarts.length ? r.lineStarts[u.line] - 1 : r.text.length;
+    const text = r.text.slice(lineStart, lineEnd).trim();
+    const go = () => gotoSourceLine(u.line, h.word);
+    return el('li', { class: u.line === h.word.line ? 'current' : '' },
+      el('button', {
+        type: 'button', class: 'word-use', onclick: go, title: `${u.line} 行に移ります`,
+        act: { kind: 'loc', path: r.path, line: u.line, show: go, click: 'show' },
+      },
+        el('span', { class: 'ln', text: String(u.line) }),
+        u.kind ? el('span', { class: 'use-kind ' + u.kind, text: USE_KIND_LABEL[u.kind] }) : null,
+        el('span', { class: 'mono use-text', text: text.length > 160 ? text.slice(0, 160) + '…' : text })));
+  });
+  $('word-uses').replaceChildren(...items);
+  renderDefinitions(h);
+}
+
+/** 履歴の場所 h で選んだ語の定義の候補。読み込み直したら探し直す */
+function loadDefinitions(h) {
+  if (!h.defs || h.defs.generation !== ui.generation) {
+    const { name, line } = h.word;
+    const promise = api('definition', { gen: ui.generation, path: h.path, atLine: line, name })
+      .then((r) => r.definitions);
+    h.defs = { generation: ui.generation, promise };
+    promise.catch(() => { if (h.defs && h.defs.promise === promise) h.defs = null; });
+  }
+  return h.defs.promise;
+}
+
+/** 定義の候補を探して、下の欄に並べる。jump なら、候補が 1 つに決まるときにそこへ移る */
+async function renderDefinitions(h, jump = false) {
+  const list = $('word-defs');
+  const word = h.word;
+  const { name, line } = word;
+  list.replaceChildren(el('li', { class: 'muted', text: '探しています…' }));
+  let defs;
+  try {
+    defs = await loadDefinitions(h);
+  } catch (e) {
+    if (ui.srcHist[ui.srcPos] === h && h.word === word) {
+      list.replaceChildren(el('li', { class: 'muted', text: e.status === 409 ? '読み込み直したので、選び直してください。' : e.message }));
+    }
+    return;
+  }
+  // 探しているあいだに、ほかの場所に移ったか、ほかの語を選んだ
+  if (ui.srcHist[ui.srcPos] !== h || h.word !== word) return;
+  const decls = ui.src ? wordUses(ui.src, name).filter((u) => u.kind === 'decl' && u.line !== line) : [];
+  const items = defs.map((d) => {
+    if (d.kind === 'statement') {
+      return el('li', {},
+        el('button', {
+          type: 'button', class: 'word-def stmt', onclick: () => openStatement(d.idx), title: 'この文の SQL を「SQL」のタブに表示します',
+          act: { kind: 'statement', idx: d.idx, path: d.path, click: 'show' },
+        },
+          el('span', { class: 'def-kind', text: 'SQL' }),
+          el('span', { class: 'mono', text: d.label })));
+    }
+    return el('li', {},
+      el('button', {
+        type: 'button', class: 'word-def', onclick: () => showSource({ path: d.path, line: d.line }), title: `${d.path}:${d.line}`,
+        act: { kind: 'loc', path: d.path, line: d.line, click: 'show' },
+      },
+        el('span', { class: 'def-kind', text: d.kind === 'type' ? '型' : 'メソッド' }),
+        el('span', { class: 'mono', text: d.label }),
+        el('span', { class: 'muted def-path', text: `${d.path.split('/').pop()}:${d.line}` })));
+  });
+  if (!items.length) {
+    items.push(el('li', {
+      class: 'muted',
+      text: decls.length
+        ? 'メソッドやクラスの定義は見つかりません。変数なら、右の一覧の「宣言」の行を見てください。'
+        : '定義は見つかりません。',
+    }));
+  }
+  list.replaceChildren(...items);
+  if (!jump) return;
+  const stmts = defs.filter((d) => d.kind === 'statement');
+  const others = defs.filter((d) => d.kind !== 'statement');
+  if (stmts.length === 1) openStatement(stmts[0].idx);
+  else if (others.length === 1) showSource({ path: others[0].path, line: others[0].line });
+  else if (defs.length > 1) toast(`定義の候補が ${defs.length} 個あります。下の一覧から選んでください。`);
+  else if (decls.length) gotoSourceLine(nearestDecl(ui.src, decls, name, line).line, h.word);
+  else toast(`「${name}」の定義は見つかりません。`, true);
+}
+
+/**
+ * line 行の name から見える宣言のうち、いちばん内側のブロックのもの（引数やローカル変数は、フィールドより優先）。
+ * 見える宣言が無ければ、line 行より前で最も近い宣言
+ */
+function nearestDecl(r, decls, name, line) {
+  const above = decls.filter((u) => u.line < line);
+  const fallback = above.length ? above[above.length - 1] : decls[0];
+  if (r.lang !== 'java') return fallback;
+  const at = wordUses(r, name).find((u) => u.line === line);
+  if (!at) return fallback;
+  let best = null;
+  let bestScope = null;
+  for (const d of decls) {
+    const scope = declScope(r, d.s);
+    if (scope[0] <= at.s && at.s <= scope[1] && (!bestScope || scope[0] >= bestScope[0])) {
+      best = d;
+      bestScope = scope;
+    }
+  }
+  return best || fallback;
+}
+
+/** ソースの波かっこと丸かっこの位置（文字列とコメントの中は除く）と、波かっこのブロック [開き, 閉じ] */
+function brackets(r) {
+  if (r.brackets) return r.brackets;
+  const events = [];
+  for (const t of r.tokens) {
+    if (t.c !== '') continue;
+    for (let i = t.s; i < t.e; i++) {
+      const ch = r.text[i];
+      if (ch === '{' || ch === '}' || ch === '(' || ch === ')') events.push([i, ch]);
+    }
+  }
+  const blocks = [];
+  const open = [];
+  for (const [i, ch] of events) {
+    if (ch === '{') open.push(i);
+    else if (ch === '}' && open.length) blocks.push([open.pop(), i]);
+  }
+  blocks.sort((a, b) => a[0] - b[0]);
+  r.brackets = { events, blocks };
+  return r.brackets;
+}
+
+/**
+ * offset に宣言した名前が見える範囲 [開き, 閉じ]。丸かっこの中の宣言（メソッドの引数、for や catch の変数）は、
+ * そのあとのブロック。ほかは、宣言を囲むいちばん内側のブロック
+ */
+function declScope(r, offset) {
+  const { events, blocks } = brackets(r);
+  let paren = 0;
+  for (const [i, ch] of events) {
+    if (i >= offset) break;
+    if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+  }
+  if (paren > 0) {
+    const next = blocks.find(([s]) => s > offset);
+    if (next) return next;
+  }
+  let best = [0, r.text.length];
+  for (const b of blocks) {
+    if (b[0] < offset && offset < b[1] && b[0] >= best[0]) best = b;
+  }
+  return best;
+}
+
+/** 文を一覧で選び、SQL のタブに表示する */
+function openStatement(idx) {
+  select(idx);
+}
+
+/** 同じファイルの line 行に移る（履歴に積む）。word は、その行に出てくる語 */
+function gotoSourceLine(line, word) {
+  if (!ui.src) return;
+  showSource({ path: ui.src.path, line }, word && { name: word.name, line });
+}
+
+/** ソースの語を押したときの処理。押した語に色を付ける。Ctrl を押していれば、定義に移る */
+function sourceClick(e) {
+  if (!ui.src || e.button !== 0) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return;
+  const word = wordAtPoint(e.clientX, e.clientY);
+  if (!word) return;
+  selectWord(word, e.ctrlKey || e.metaKey);
+}
+
+/** 画面の位置にある語と、その行。語が無ければ null */
+function wordAtPoint(x, y, container = $('source-code')) {
+  let node;
+  let offset;
+  if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    if (!p) return null;
+    node = p.offsetNode;
+    offset = p.offset;
+  } else if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(x, y);
+    if (!r) return null;
+    node = r.startContainer;
+    offset = r.startOffset;
+  }
+  if (!node || node.nodeType !== Node.TEXT_NODE) return null;
+  const lineEl = node.parentElement.closest('.line');
+  if (!lineEl || !container.contains(lineEl) || node.parentElement.closest('.ln')) return null;
+  const text = node.textContent;
+  let s = offset;
+  let e = offset;
+  while (s > 0 && IDENT_CHAR.test(text[s - 1])) s--;
+  while (e < text.length && IDENT_CHAR.test(text[e])) e++;
+  const name = text.slice(s, e);
+  if (!name || /^\p{N}/u.test(name)) return null;
+  return { name, line: Number(lineEl.querySelector('.ln').textContent) };
+}
+
+/** 語を選ぶ。同じ場所の履歴に語を覚え、色付けし直す */
+function selectWord(word, jump) {
+  const h = ui.srcHist[ui.srcPos];
+  if (!h) return;
+  const same = h.word && h.word.name === word.name && h.word.line === word.line;
+  if (!same) {
+    saveSourceScroll();
+    h.word = word;
+    h.defs = null;
+    renderSource(ui.src, h);
+  }
+  if (jump) renderDefinitions(h, true);
+}
+
+/** 語の色付けをやめる */
+function clearWord() {
+  const h = ui.srcHist[ui.srcPos];
+  if (!h || !h.word) return;
+  saveSourceScroll();
+  h.word = null;
+  h.defs = null;
+  renderSource(ui.src, h);
+}
+
+/** ソースのタブに表示しているファイルを、エディタで開く。語を選んでいれば、その行を開く */
+async function openSourceInEditor() {
+  const h = ui.srcHist[ui.srcPos];
+  if (!h) return;
+  try {
+    await api('open', { path: h.path, line: h.word ? h.word.line : h.line, gen: ui.generation }, 'POST');
+    toast('ファイルを開きました');
+  } catch (e) {
+    toast(e.status === 409 ? '読み込み直したので、選び直してください。' : e.message, true);
+  }
+}
+
+/** ソースのタブのキー操作。Alt+← と Alt+→ で戻る・進む、F12 で定義に移る、Esc で語の色付けをやめる */
+function sourceKeydown(e) {
+  if (ui.pane !== 'source' || $('source-pane').hidden) return;
+  const open = document.querySelector('dialog[open]');
+  if (open && open.id !== 'viewer-dialog') return;
+  if (e.target.closest && e.target.closest('input, textarea, select')) return;
+  if (e.altKey && e.key === 'ArrowLeft') {
+    e.preventDefault();
+    moveSourceHistory(-1);
+  } else if (e.altKey && e.key === 'ArrowRight') {
+    e.preventDefault();
+    moveSourceHistory(1);
+  } else if (e.key === 'F12') {
+    const h = ui.srcHist[ui.srcPos];
+    if (h && h.word) {
+      e.preventDefault();
+      renderDefinitions(h, true);
+    }
+  } else if (e.key === 'Escape') {
+    // 大きく表示しているときは、語に色を付けていれば色付けだけをやめ、付けていなければ大きな表示を閉じる
+    const h = ui.srcHist[ui.srcPos];
+    if (open && h && h.word) e.preventDefault();
+    clearWord();
+  }
+}
+
+// ---------------------------------------------------------------- 大きく表示する
+
+/** 右の欄（SQL とソースのタブ）を、手前のダイアログに移して大きく表示する。閉じると元の場所に戻す */
+function openViewer() {
+  const d = $('viewer-dialog');
+  if (d.open) return;
+  hideTip();
+  closeMenu();
+  $('viewer-host').append($('detail-pane'));
+  d.showModal();
+  $('viewer-toggle').textContent = '閉じる';
+  $('viewer-toggle').dataset.tip = '大きな表示を閉じて、詳細の欄を元の場所に戻します（Esc）。';
+  const focus = ui.pane === 'source' ? $('source-code') : $('code');
+  focus.focus({ preventScroll: true });
+}
+
+function closeViewer() {
+  const d = $('viewer-dialog');
+  if (d.open) d.close();
+}
+
+/** 文の一覧と詳細を、左右に並べるか上下に並べるか */
+function setLayout(vertical) {
+  document.body.classList.toggle('layout-v', vertical);
+  localStorage.setItem('layout', vertical ? 'v' : 'h');
+  $('layout-btn').textContent = vertical ? '左右に並べる' : '上下に並べる';
+  $('splitter').setAttribute('aria-orientation', vertical ? 'horizontal' : 'vertical');
+}
+
+function initLayout() {
+  setLayout(localStorage.getItem('layout') === 'v');
+  $('layout-btn').addEventListener('click', () => setLayout(!document.body.classList.contains('layout-v')));
+}
+
+function initViewer() {
+  $('viewer-toggle').addEventListener('click', () => ($('viewer-dialog').open ? closeViewer() : openViewer()));
+  $('viewer-dialog').addEventListener('close', () => {
+    hideTip();
+    closeMenu();
+    $('splitter').after($('detail-pane'));
+    $('viewer-toggle').textContent = '大きく表示';
+    $('viewer-toggle').dataset.tip = '詳細の欄（SQL とソースのタブ）を、画面の手前に大きく表示します。閉じるときは「閉じる」か Esc を押します。';
+  });
+}
+
+// ---------------------------------------------------------------- 右クリックのメニューと、画面の下の操作の案内
+
+// 押せる要素には、el の act 属性で「何の要素か」（テーブル、列、文など）を付けておく。
+// 右クリックすると、その種類に合わせた操作をメニューに並べる。act.click は左クリックでする操作の id で、
+// メニューではその項目を太字にし、「クリック」と添える。マウスを乗せると、画面の下の帯に操作を書く。
+const SEP = 'sep';
+
+/** 要素から上にたどって、最初に見つかった操作の対象 */
+function actOf(node) {
+  for (let n = node instanceof Element ? node : node && node.parentElement; n; n = n.parentElement) {
+    if (n.actTarget) return { el: n, act: n.actTarget };
+  }
+  return null;
+}
+
+/** 左クリックでする操作の対象。押した要素に左クリックの操作が無ければ、外側の要素（文の行など）の操作 */
+function clickActOf(node) {
+  for (let found = actOf(node); found; found = actOf(found.el.parentElement)) {
+    if (found.act.click) return found;
+  }
+  return null;
+}
+
+/** 操作の対象のメニュー: { title, items }。items の各項目は { id, label, ex, key, run } か SEP */
+function actMenu(a) {
+  let menu;
+  switch (a.kind) {
+    case 'table': menu = tableMenu(a); break;
+    case 'col': menu = columnMenu(a); break;
+    case 'statement': menu = statementMenu(a); break;
+    case 'caller': menu = callerMenu(a); break;
+    case 'method': menu = methodMenu(a); break;
+    case 'loc': menu = locMenu(a); break;
+    case 'file': menu = fileMenu(a); break;
+    case 'folder': menu = folderMenu(a); break;
+    case 'word': menu = wordMenu(a); break;
+    default: return null;
+  }
+  for (const it of menu.items) {
+    if (it !== SEP && it && it.id && it.id === a.click) {
+      it.primary = true;
+      it.key = it.key || 'クリック';
+    }
+  }
+  return menu;
+}
+
+function tableMenu(a) {
+  const n = a.name;
+  return {
+    title: `テーブル ${n}`,
+    items: [
+      { id: 'table', label: 'このテーブルを使う文に絞り込む', ex: `table:${n}`, run: () => addFilter('table', n) },
+      ...OPS.map(([, label, kind]) => ({
+        id: kind, label: `${opsTitle(label)}文に絞り込む`, ex: `${kind}:${n}`, run: () => addFilter(kind, n),
+      })),
+      { label: 'このテーブルを使う文を除く', ex: `-table:${n}`, run: () => addFilter('table', n, true) },
+      SEP,
+      { label: 'このテーブルの列の使われ方を見る', run: () => showColumnsOfTable(n) },
+      { label: 'テーブル（CRUD）の表で見る', run: () => showTableRow(n) },
+      SEP,
+      { label: 'テーブル名をコピー', run: () => copyText(n, 'テーブル名') },
+    ],
+  };
+}
+
+function columnMenu(a) {
+  const v = columnFilterValue(a.name);
+  const clauses = CLAUSES.filter(([k, , kind]) => kind && (!a.clauses || a.clauses.includes(k)));
+  return {
+    title: `列 ${a.name}`,
+    items: [
+      { id: 'col', label: 'この列を使う文に絞り込む', ex: `col:${v}`, run: () => addFilter('col', v) },
+      ...clauses.map(([k, label, kind]) => ({
+        id: kind, label: `${withParticle(COLUMN_CLAUSE_NAMES[k] || label, 'に')}書いた文に絞り込む`, ex: `${kind}:${v}`,
+        run: () => addFilter(kind, v),
+      })),
+      { label: 'この列を使う文を除く', ex: `-col:${v}`, run: () => addFilter('col', v, true) },
+      SEP,
+      { label: '列の使われ方の表で見る', run: () => showColumnRow(a.name) },
+      SEP,
+      { label: '列名をコピー', run: () => copyText(a.name, '列名') },
+    ],
+  };
+}
+
+function statementMenu(a) {
+  const path = a.path && normPath(a.path);
+  const shown = a.idx === ui.selectedIdx && ui.detail;
+  return {
+    title: a.fullId ? `文 ${shortStatementId(a.fullId)}` : '文',
+    items: [
+      { id: 'show', label: 'この文の SQL を表示する', run: () => showStatement(a.idx, 'sql') },
+      { label: 'ファイルの全体を「SQL」のタブに表示する', run: () => showStatement(a.idx, 'file') },
+      { label: 'ファイルの全体を大きく表示する', run: () => { showStatement(a.idx, 'file'); openViewer(); } },
+      { label: 'ファイルをエディタで開く', key: a.inList ? 'ダブルクリック' : null, run: () => openInEditor({ idx: a.idx }) },
+      { label: 'エクスプローラーで表示する', run: () => revealStatement(a.idx) },
+      SEP,
+      path ? { label: 'このファイルの文に絞り込む', ex: `file:${path}`, run: () => addFilter('file', path) } : null,
+      SEP,
+      a.fullId ? { label: 'namespace.id をコピー', run: () => copyText(a.fullId, 'namespace.id ') } : null,
+      shown ? { label: '表示している SQL をコピー', run: () => copyShownCode() } : null,
+    ],
+  };
+}
+
+function callerMenu(a) {
+  return {
+    title: `呼び出し元 ${a.method}`,
+    items: [
+      { id: 'show', label: 'ソースのタブで、この行を表示する', run: () => showSource({ idx: a.idx, caller: a.caller }) },
+      { label: 'この行を大きく表示する', run: () => showSource({ idx: a.idx, caller: a.caller }).then(openViewer) },
+      { label: 'エディタで、この行を開く', run: () => openInEditor({ idx: a.idx, caller: a.caller }) },
+      SEP,
+      { label: 'メソッド名をコピー', run: () => copyText(a.method, 'メソッド名') },
+      { label: 'パスと行をコピー', run: () => copyText(`${a.path}:${a.line}`, 'パスと行') },
+    ],
+  };
+}
+
+function methodMenu(a) {
+  return {
+    title: `メソッド ${a.name}`,
+    items: [
+      { id: 'show', label: 'ソースのタブで、このメソッドを表示する', run: () => showSource({ method: a.id, line: a.line || '' }) },
+      { label: 'このメソッドを大きく表示する', run: () => showSource({ method: a.id, line: a.line || '' }).then(openViewer) },
+      { label: 'エディタで、このメソッドを開く', run: () => openInEditor({ method: a.id, line: a.line || '' }) },
+      SEP,
+      { label: 'メソッド名をコピー', run: () => copyText(a.name, 'メソッド名') },
+      { label: 'パスと行をコピー', run: () => copyText(`${a.path}:${a.line}`, 'パスと行') },
+    ],
+  };
+}
+
+function locMenu(a) {
+  return {
+    title: `${a.path.split('/').pop()}:${a.line}`,
+    items: [
+      { id: 'show', label: 'ソースのタブで、この行を表示する', run: a.show || (() => showSource({ path: a.path, line: a.line })) },
+      { label: 'この行を大きく表示する', run: () => showSource({ path: a.path, line: a.line }).then(openViewer) },
+      { label: 'エディタで、この行を開く', run: () => openInEditor({ path: a.path, line: a.line }) },
+      SEP,
+      { label: 'パスと行をコピー', run: () => copyText(`${a.path}:${a.line}`, 'パスと行') },
+    ],
+  };
+}
+
+function fileMenu(a) {
+  if (!a.sql) {
+    return {
+      title: `ファイル ${a.path.split('/').pop()}`,
+      items: [
+        { id: 'show', label: 'ファイルを「ソース」のタブに表示する', run: () => showSource({ path: a.path, line: 1 }) },
+        { label: 'ファイルを大きく表示する', run: () => showSource({ path: a.path, line: 1 }).then(openViewer) },
+        { label: 'エディタで開く', run: () => openInEditor({ path: a.path, line: 1 }) },
+        SEP,
+        { label: 'パスをコピー', run: () => copyText(a.path, 'パス') },
+      ],
+    };
+  }
+  return {
+    title: `ファイル ${a.path.split('/').pop()}`,
+    items: [
+      { id: 'show', label: 'ファイルの全体を「SQL」のタブに表示する', run: () => showFile(a.path) },
+      { label: 'ファイルの全体を大きく表示する', run: () => showFile(a.path).then(openViewer) },
+      { label: 'ファイルを「ソース」のタブに表示する', run: () => showSource({ path: a.path, line: 1 }) },
+      { label: 'エディタで開く', run: () => openInEditor({ path: a.path, line: 1 }) },
+      SEP,
+      { id: 'filter', label: 'このファイルの文に絞り込む', ex: `file:${a.path}`, run: () => addFilter('file', a.path) },
+      { label: 'このファイルの文を除く', ex: `-file:${a.path}`, run: () => addFilter('file', a.path, true) },
+      SEP,
+      { label: 'パスをコピー', run: () => copyText(a.path, 'パス') },
+    ],
+  };
+}
+
+function folderMenu(a) {
+  return {
+    title: `フォルダ ${a.path}`,
+    items: [
+      { id: 'toggle', label: a.open ? 'フォルダを閉じる' : 'フォルダを開く', run: a.toggle },
+      SEP,
+      { id: 'filter', label: 'このフォルダの下の文に絞り込む', ex: `file:${a.path}`, run: () => addFilter('file', a.path) },
+      { label: 'このフォルダの下の文を除く', ex: `-file:${a.path}`, run: () => addFilter('file', a.path, true) },
+      SEP,
+      { label: 'パスをコピー', run: () => copyText(a.path, 'パス') },
+    ],
+  };
+}
+
+/** ソースのタブのコードの語 */
+function wordMenu(a) {
+  const word = { name: a.name, line: a.line };
+  return {
+    title: `「${a.name}」（${a.line} 行）`,
+    items: [
+      { id: 'mark', label: 'この語に色を付けて、出てくる行を並べる', run: () => selectWord(word, false) },
+      { label: '定義に移る', key: 'Ctrl+クリック', run: () => selectWord(word, true) },
+      { label: 'エディタで、この行を開く', run: () => openInEditor({ path: a.path, line: a.line }) },
+      SEP,
+      { label: 'この語を含む文を検索する', ex: a.name, run: () => addTerm(a.name) },
+      { label: 'この語をコピー', run: () => copyText(a.name, '語') },
+    ],
+  };
+}
+
+/** SQL のタブのコードの語。詳細のテーブルや列の名前なら、そのテーブルや列のメニューにする */
+function sqlWordMenu(name) {
+  const lower = name.toLowerCase();
+  const a = ui.detail && ui.detail.analysis;
+  const tail = [
+    { label: 'この語を含む文を検索する', ex: name, run: () => addTerm(name) },
+    { label: 'この語をコピー', run: () => copyText(name, '語') },
+  ];
+  const table = a && a.tables.find((t) => t.name.toLowerCase() === lower || t.name.toLowerCase().endsWith('.' + lower));
+  if (table) {
+    const m = tableMenu({ name: table.name });
+    m.items.push(SEP, ...tail);
+    return m;
+  }
+  const cols = a ? a.columns.filter((c) => c.name.toLowerCase().endsWith('.' + lower)) : [];
+  if (cols.length === 1) {
+    const m = columnMenu({ name: cols[0].name, clauses: cols[0].clauses });
+    m.items.push(SEP, ...tail);
+    return m;
+  }
+  // 同じ名前の列が 2 つ以上のテーブルにあるときは、どの列かを選べるようにする
+  const items = cols.map((c) => ({
+    label: `${c.name} を使う文に絞り込む`, ex: `col:${columnFilterValue(c.name)}`,
+    run: () => addFilter('col', columnFilterValue(c.name)),
+  }));
+  return { title: `「${name}」`, items: items.length ? [...items, SEP, ...tail] : tail };
+}
+
+function selectionMenu(text) {
+  const short = text.length > 24 ? text.slice(0, 24) + '…' : text;
+  return {
+    title: `選んだ文字「${short.replace(/\s+/g, ' ')}」`,
+    items: [
+      { label: 'コピー', key: 'Ctrl+C', run: () => copyText(text, '選んだ文字') },
+      text.length <= 200 ? { label: 'この文字を含む文を検索する', run: () => addTerm(text.replace(/\s+/g, ' ')) } : null,
+    ],
+  };
+}
+
+// ---- メニューから呼ぶ操作
+
+function showStatement(idx, view) {
+  ui.view = view;
+  select(idx);
+}
+
+function showColumnsOfTable(name) {
+  $('colview-table').value = name;
+  $('colview-filter').value = '';
+  setListView('columns');
+  loadColumns();
+}
+
+function showColumnRow(name) {
+  $('colview-table').value = '';
+  $('colview-filter').value = name;
+  setListView('columns');
+  loadColumns();
+}
+
+function showTableRow(name) {
+  $('crud-filter').value = name;
+  setListView('tables');
+  loadTables();
+}
+
+async function openInEditor(params) {
+  try {
+    await api('open', { ...params, gen: ui.generation }, 'POST');
+    toast('ファイルを開きました');
+  } catch (e) {
+    toast(e.status === 409 ? '読み込み直したので、選び直してください。' : e.message, true);
+  }
+}
+
+async function revealStatement(idx) {
+  try {
+    await api('reveal', { idx, gen: ui.generation }, 'POST');
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function copyShownCode() {
+  const t = currentText();
+  if (t) copyText(t.text, ui.view === 'sql' ? 'SQL ' : 'ソース');
+}
+
+// ---- メニューの表示
+
+const ctxMenu = el('div', { id: 'ctx-menu', class: 'ctx-menu', role: 'menu', hidden: '' });
+let ctxReturnFocus = null;
+
+function openMenu(menu, x, y) {
+  hideTip();
+  const rows = [];
+  if (menu.title) rows.push(el('div', { class: 'ctx-title', text: menu.title }));
+  for (const it of menu.items) {
+    if (!it) continue;
+    if (it === SEP) {
+      // 区切りを続けたり、先頭や最後に置いたりしない
+      if (rows.length && !rows[rows.length - 1].classList.contains('ctx-sep')
+        && !rows[rows.length - 1].classList.contains('ctx-title')) {
+        rows.push(el('div', { class: 'ctx-sep', role: 'separator' }));
+      }
+      continue;
+    }
+    rows.push(el('button', {
+      type: 'button', role: 'menuitem', tabindex: '-1', class: 'ctx-item' + (it.primary ? ' primary' : ''),
+      onclick: () => { closeMenu(); it.run(); },
+    }, el('span', { class: 'ctx-label', text: it.label }),
+    it.ex ? el('code', { class: 'ctx-ex', text: it.ex }) : el('span'),
+    it.key ? el('span', { class: 'ctx-key', text: it.key }) : el('span')));
+  }
+  while (rows.length && rows[rows.length - 1].classList.contains('ctx-sep')) rows.pop();
+  if (!rows.some((r) => r.classList.contains('ctx-item'))) return;
+  ctxReturnFocus = document.activeElement;
+  ctxMenu.replaceChildren(...rows);
+  // モーダルのダイアログは一番手前に出るので、大きく表示しているときは、ダイアログの中に置く
+  const host = document.querySelector('dialog[open]') || document.body;
+  if (ctxMenu.parentNode !== host) host.append(ctxMenu);
+  ctxMenu.hidden = false;
+  ctxMenu.style.left = '0px';
+  ctxMenu.style.top = '0px';
+  const w = ctxMenu.offsetWidth;
+  const h = ctxMenu.offsetHeight;
+  const margin = 4;
+  ctxMenu.style.left = `${Math.max(margin, Math.min(x, window.innerWidth - w - margin))}px`;
+  // 下に入りきらなければ、押した所の上に出す
+  ctxMenu.style.top = `${y + h > window.innerHeight - margin ? Math.max(margin, y - h) : y}px`;
+  ctxMenu.querySelector('.ctx-item').focus();
+}
+
+function closeMenu() {
+  if (ctxMenu.hidden) return;
+  const hadFocus = ctxMenu.contains(document.activeElement);
+  ctxMenu.hidden = true;
+  if (hadFocus && ctxReturnFocus && ctxReturnFocus.isConnected) ctxReturnFocus.focus({ preventScroll: true });
+  ctxReturnFocus = null;
+}
+
+function menuKeydown(e) {
+  const items = [...ctxMenu.querySelectorAll('.ctx-item')];
+  const i = items.indexOf(document.activeElement);
+  let next = null;
+  switch (e.key) {
+    case 'ArrowDown': next = items[(i + 1) % items.length]; break;
+    case 'ArrowUp': next = items[(i - 1 + items.length) % items.length]; break;
+    case 'Home': next = items[0]; break;
+    case 'End': next = items[items.length - 1]; break;
+    case 'Escape': case 'Tab': closeMenu(); break;
+    default: return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  if (next) next.focus();
+}
+
+/** 右クリックした所（キーボードで開いたときはフォーカスのある要素）のメニュー。無ければ null */
+function menuAt(node, x, y, kb) {
+  // 選んだ文字があり、その上で右クリックしたら、選んだ文字の操作を先に並べる
+  const sel = window.getSelection();
+  const selected = sel && !sel.isCollapsed && sel.containsNode(node, true) ? sel.toString().trim() : '';
+  const target = node;
+  let menu = null;
+  const src = $('source-code');
+  const code = $('code');
+  if (src.contains(target)) {
+    const h = ui.srcHist[ui.srcPos];
+    const word = kb ? h && h.word : wordAtPoint(x, y, src);
+    if (word && ui.src) menu = actMenu({ kind: 'word', name: word.name, line: word.line, path: ui.src.path, click: 'mark' });
+  } else if (code.contains(target)) {
+    const word = kb ? null : wordAtPoint(x, y, code);
+    if (word) menu = sqlWordMenu(word.name);
+  } else {
+    const found = actOf(target);
+    if (found) menu = actMenu(found.act);
+  }
+  if (!selected) return menu;
+  const s = selectionMenu(selected);
+  if (menu) s.items.push(SEP, ...menu.items);
+  return s;
+}
+
+function pointInside(x, y, node) {
+  if (!(node instanceof Element)) return false;
+  const r = node.getBoundingClientRect();
+  return (x || y) && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+/** 入力欄とダイアログ（大きく表示しているときを除く）では、ブラウザのメニューを出す */
+function nativeMenuArea(node) {
+  return !(node instanceof Element) || !!node.closest('input, textarea, select, dialog:not(#viewer-dialog), #ctx-menu');
+}
+
+let keyMenuAt = 0;
+
+function onContextMenu(e) {
+  // キーボードでメニューを開いた直後に、ブラウザが送ってくる contextmenu は、ブラウザのメニューを出さずに捨てる
+  if (Date.now() - keyMenuAt < 1000) {
+    e.preventDefault();
+    return;
+  }
+  // Shift を押しながら右クリックすると、ブラウザのメニューを出す
+  if (e.shiftKey || nativeMenuArea(e.target)) return;
+  const kb = !pointInside(e.clientX, e.clientY, e.target);
+  if (kb) {
+    if (openKeyMenu()) e.preventDefault();
+    return;
+  }
+  const menu = menuAt(e.target, e.clientX, e.clientY, false);
+  if (!menu) return;
+  e.preventDefault();
+  openMenu(menu, e.clientX, e.clientY);
+}
+
+/** Shift+F10 とアプリケーションキーで、フォーカスのある所のメニューを出す。出したら true */
+function openKeyMenu() {
+  let target = document.activeElement;
+  if (nativeMenuArea(target)) return false;
+  // 文の一覧では、選んでいる行のメニュー
+  if (target === $('results')) target = $('results').querySelector('li.selected') || target;
+  const menu = menuAt(target, 0, 0, true);
+  if (!menu) return false;
+  const r = target.getBoundingClientRect();
+  openMenu(menu, r.left + 8, Math.min(r.bottom, window.innerHeight - 8));
+  return true;
+}
+
+function menuKeyDown(e) {
+  if (!((e.shiftKey && e.key === 'F10') || e.key === 'ContextMenu')) return;
+  if (!ctxMenu.hidden) return;
+  if (openKeyMenu()) {
+    e.preventDefault();
+    keyMenuAt = Date.now();
+  }
+}
+
+// ---- 画面の下の帯の、操作の案内
+
+/** マウスを乗せた所でできる操作の案内。何もできない所なら空 */
+function actHintAt(node) {
+  if (!(node instanceof Element)) return '';
+  if ($('source-code').contains(node) && node.closest('.lc')) {
+    return 'クリック: 語に色を付ける ／ Ctrl+クリック: 定義に移る ／ 右クリック: ほかの操作';
+  }
+  if ($('code').contains(node) && node.closest('.lc')) {
+    return '右クリック: 語で検索、テーブルや列で絞り込み';
+  }
+  const found = actOf(node);
+  if (!found) return '';
+  const parts = [];
+  const clicked = clickActOf(node);
+  const clickMenu = clicked && actMenu(clicked.act);
+  const primary = clickMenu && clickMenu.items.find((it) => it && it !== SEP && it.primary);
+  if (primary) parts.push(`クリック: ${primary.label}`);
+  if (clicked && clicked.act.inList) parts.push('ダブルクリック: ファイルを開く');
+  const menu = actMenu(found.act);
+  parts.push(`右クリック: ${menu.title} のメニュー`);
+  return parts.join(' ／ ');
+}
+
+let hintNode = null;
+function updateActHint(node) {
+  if (node === hintNode) return;
+  hintNode = node;
+  $('act-hint').textContent = actHintAt(node);
+}
+
+/** 一覧と詳細の上の案内。隠したら、「検索の書き方」の画面からまた表示するまで隠す */
+function initGuides() {
+  const set = (hide) => {
+    document.body.classList.toggle('hide-guides', hide);
+    localStorage.setItem('hideGuides', hide ? '1' : '0');
+  };
+  document.body.classList.toggle('hide-guides', localStorage.getItem('hideGuides') === '1');
+  for (const b of document.querySelectorAll('.guide-hide')) b.addEventListener('click', () => set(true));
+  $('guides-show').addEventListener('click', () => {
+    set(false);
+    toast('画面の案内を表示しました');
+  });
+}
+
+function initContextMenu() {
+  document.addEventListener('contextmenu', onContextMenu);
+  document.addEventListener('keydown', menuKeyDown);
+  ctxMenu.addEventListener('keydown', menuKeydown);
+  document.addEventListener('pointerdown', (e) => { if (!ctxMenu.contains(e.target)) closeMenu(); }, true);
+  document.addEventListener('scroll', (e) => { if (!ctxMenu.contains(e.target)) closeMenu(); }, true);
+  window.addEventListener('blur', closeMenu);
+  window.addEventListener('resize', closeMenu);
+  document.addEventListener('pointerover', (e) => { if (e.pointerType === 'mouse') updateActHint(e.target); });
+  document.addEventListener('pointerleave', () => updateActHint(null));
+  // キーボードで移ったときも、フォーカスのある所の操作を案内する
+  document.addEventListener('focusin', (e) => { if (!ctxMenu.contains(e.target)) updateActHint(e.target); });
 }
 
 // ---------------------------------------------------------------- ツールチップ（マウスを乗せたときだけ出す）
@@ -1887,9 +3162,10 @@ function renderCallers(d) {
   return el('details', { class: 'cols callers', open: '' },
     el('summary', { text: `呼び出し元（${d.callers.length}）` }),
     el('ul', { class: 'caller-list' }, ...d.callers.map((c, i) => {
-      const go = () => openCaller(i);
+      const go = () => showSource({ idx: ui.selectedIdx, caller: i });
       return el('li', {
-        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、このファイルを開きます（設定でエディタのコマンドを指定していれば、この行を開きます）`,
+        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、このファイルのこの行を表示します`,
+        act: { kind: 'caller', idx: ui.selectedIdx, caller: i, path: normPath(c.relativePath), line: c.line, method: c.method, click: 'show' },
         onclick: go,
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
       }, el('span', { class: 'where mono', text: `${c.relativePath.split(/[\\/]/).pop()}:${c.line}` }),
@@ -1897,16 +3173,6 @@ function renderCallers(d) {
       c.via ? impactViaBadge(c.via) : null,
       el('code', { class: 'call', text: c.code }));
     })));
-}
-
-async function openCaller(i) {
-  if (ui.selectedIdx === null) return;
-  try {
-    await api('open', { idx: ui.selectedIdx, gen: ui.generation, caller: i }, 'POST');
-    toast('ファイルを開きました');
-  } catch (e) {
-    toast(e.message, true);
-  }
 }
 
 async function openFile() {
@@ -1927,6 +3193,14 @@ async function revealFile() {
     toast(e.message, true);
   }
 }
+
+// 一覧の上に出す、その一覧で何が分かり、どこを押せば何ができるかの案内
+const LIST_GUIDE = {
+  statements: '検索に一致した文です。クリックすると、詳細の欄にその SQL を表示します。ダブルクリックか Enter でファイルを開きます。行やテーブルの札を右クリックすると、絞り込みなどのメニューを出します。',
+  tables: 'テーブルごとに、読み書きする文の数です。数を押すとその操作をする文に、テーブル名を押すとそのテーブルを使う文に絞り込みます。右クリックで、そのテーブルの列の使われ方の表に移れます。',
+  columns: '列ごとに、どの句でその列を使う文が何件あるかです。数を押すとその句でその列を使う文に、列名を押すとその列を使う文に絞り込みます。テーブルの入力欄に名前を入れると、そのテーブルの列だけを並べます。',
+  impact: '検索に一致した文を呼び出すメソッドを、API や定期実行などの入口までさかのぼります。メソッドを押すと「ソース」のタブにそのメソッドを、文を押すと「SQL」のタブにその文を表示します。',
+};
 
 const EXPORT_TITLE = {
   statements: '検索に一致した文を CSV ファイルに出力します',
@@ -2065,20 +3339,28 @@ function restoreHash() {
 
 function initSplitter() {
   const splitter = $('splitter');
+  const root = document.documentElement;
   const saved = localStorage.getItem('resultsWidth');
-  if (saved) document.documentElement.style.setProperty('--results-w', saved);
+  if (saved) root.style.setProperty('--results-w', saved);
+  const savedH = localStorage.getItem('resultsHeight');
+  if (savedH) root.style.setProperty('--results-h', savedH);
   splitter.addEventListener('pointerdown', (ev) => {
     splitter.setPointerCapture(ev.pointerId);
     splitter.classList.add('dragging');
-    const main = $('main').getBoundingClientRect();
+    const work = $('work').getBoundingClientRect();
+    // 上下に並べているときは高さを、左右に並べているときは幅を変える
+    const vertical = document.body.classList.contains('layout-v');
+    const name = vertical ? '--results-h' : '--results-w';
     const move = (e) => {
-      const pct = Math.max(20, Math.min(75, ((e.clientX - main.left) / main.width) * 100));
-      document.documentElement.style.setProperty('--results-w', pct.toFixed(1) + '%');
+      const pct = vertical
+        ? Math.max(15, Math.min(80, ((e.clientY - work.top) / work.height) * 100))
+        : Math.max(20, Math.min(75, ((e.clientX - work.left) / work.width) * 100));
+      root.style.setProperty(name, pct.toFixed(1) + '%');
     };
     const up = () => {
       splitter.classList.remove('dragging');
       splitter.removeEventListener('pointermove', move);
-      localStorage.setItem('resultsWidth', getComputedStyle(document.documentElement).getPropertyValue('--results-w').trim());
+      localStorage.setItem(vertical ? 'resultsHeight' : 'resultsWidth', getComputedStyle(root).getPropertyValue(name).trim());
     };
     splitter.addEventListener('pointermove', move);
     splitter.addEventListener('pointerup', up, { once: true });
@@ -2148,6 +3430,7 @@ function bindEvents() {
   $('opt-wrap').addEventListener('change', () => {
     localStorage.setItem('wrap', $('opt-wrap').checked ? '1' : '0');
     $('code').classList.toggle('wrap', $('opt-wrap').checked);
+    $('source-code').classList.toggle('wrap', $('opt-wrap').checked);
   });
   $('match-prev').addEventListener('click', () => gotoMark(ui.markPos - 1));
   $('match-next').addEventListener('click', () => gotoMark(ui.markPos + 1));
@@ -2195,28 +3478,17 @@ function bindEvents() {
   }
 
   $('builder-btn').addEventListener('click', openBuilder);
-  for (const b of $('b-target').querySelectorAll('button')) {
-    b.addEventListener('click', () => setBuilderTarget(b.dataset.target));
+  $('b-add-row').addEventListener('click', addBuilderRow);
+  $('builder-form').addEventListener('submit', applyBuilder);
+  $('source-open').addEventListener('click', openSourceInEditor);
+  $('source-back').addEventListener('click', () => moveSourceHistory(-1));
+  $('source-forward').addEventListener('click', () => moveSourceHistory(1));
+  $('source-code').addEventListener('click', sourceClick);
+  $('word-close').addEventListener('click', clearWord);
+  for (const b of $('pane-tabs').querySelectorAll('button')) {
+    b.addEventListener('click', () => switchPane(b.dataset.pane));
   }
-  $('b-table').addEventListener('input', () => { fillColumnList(); updateBuilder(); });
-  $('builder-form').addEventListener('input', updateBuilder);
-  $('builder-form').addEventListener('change', updateBuilder);
-  $('b-cond').addEventListener('click', () => {
-    for (const i of $('b-clauses').querySelectorAll('input')) i.checked = ['where', 'join', 'having'].includes(i.value);
-    updateBuilder();
-  });
-  $('b-clear').addEventListener('click', () => {
-    for (const i of $('b-clauses').querySelectorAll('input')) i.checked = false;
-    updateBuilder();
-  });
-  $('builder-form').addEventListener('submit', (e) => {
-    const c = builderCondition();
-    if (!c) {
-      e.preventDefault();
-      return;
-    }
-    addFilter(c.kind, c.value, c.negate);
-  });
+  document.addEventListener('keydown', sourceKeydown);
   $('copy-id').addEventListener('click', () => { if (ui.detail) copyText(ui.detail.fullId, 'namespace.id '); });
 
   document.addEventListener('keydown', (e) => {
@@ -2248,6 +3520,10 @@ async function init() {
   initSplitter();
   initFilesPane();
   initTips();
+  initContextMenu();
+  initGuides();
+  initViewer();
+  initLayout();
 
   let s;
   try {

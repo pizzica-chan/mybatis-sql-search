@@ -23,7 +23,7 @@ public final class Boot {
                     + System.getProperty("java.home") + "）\n\n"
                     + "Java " + REQUIRED + " 以降を入れて、環境変数 JAVA_HOME にそのフォルダを設定してください。";
             System.err.println(message);
-            boolean cli = args.length > 0 && "--cli".equals(args[0]);
+            boolean cli = args.length > 0 && ("--cli".equals(args[0]) || "--stop".equals(args[0]));
             if (!cli && !GraphicsEnvironment.isHeadless()) {
                 JOptionPane.showMessageDialog(null, message, "MyBatis SQL Search", JOptionPane.ERROR_MESSAGE);
             }

@@ -328,7 +328,7 @@ public final class SqlAnalyzer {
             }
 
             List<String> realTables = new ArrayList<>(names);
-            ColumnUsages usages = ColumnUsages.of(st, c.selects);
+            ColumnUsages usages = ColumnUsages.of(st, c.selects, c.existsSelects);
             Set<Column> allColumns = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
             List<Column> ordered = new ArrayList<>();
             for (Column col : c.columnRefs) {
@@ -347,21 +347,65 @@ public final class SqlAnalyzer {
                         || PSEUDO_COLUMNS.contains(colName.toUpperCase(Locale.ROOT))) {
                     continue;
                 }
-                String table = usages.table(col);
-                if (table == null) {
-                    if (col.getTable() != null && col.getTable().getName() != null) {
-                        String q = col.getTable().getFullyQualifiedName();
-                        table = aliases.getOrDefault(key(q), aliases.getOrDefault(key(col.getTable().getName()), q));
-                    } else if (realTables.size() == 1) {
-                        table = realTables.get(0);
-                    } else {
-                        table = "?";
+                // 副問い合わせの別名や WITH の名前の列は、中の SELECT でたどった先の列として、この列の句を記録する
+                for (Column base : bases(col, usages)) {
+                    String baseName = base.getColumnName();
+                    String table = usages.table(base);
+                    if (table == null) {
+                        if (base.getTable() != null && base.getTable().getName() != null) {
+                            String q = base.getTable().getFullyQualifiedName();
+                            table = aliases.getOrDefault(key(q), aliases.getOrDefault(key(base.getTable().getName()), q));
+                        } else if (realTables.size() == 1) {
+                            table = realTables.get(0);
+                        } else {
+                            table = "?";
+                        }
                     }
+                    if (baseName.equals("*")
+                            && (isDummyTable(table) || !isTable(tables, restore(table, parsed.placeholders())))) {
+                        // DUAL や、テーブルが決まらない * は、テーブルの列ではない
+                        continue;
+                    }
+                    String name = restore(table, parsed.placeholders()) + "." + restore(baseName, parsed.placeholders());
+                    columns.computeIfAbsent(name, k -> EnumSet.noneOf(Clause.class)).addAll(usages.clauses(col));
                 }
-                String name = restore(table, parsed.placeholders()) + "." + restore(colName, parsed.placeholders());
-                columns.computeIfAbsent(name, k -> EnumSet.noneOf(Clause.class)).addAll(usages.clauses(col));
             }
         }
+    }
+
+    /**
+     * 列が副問い合わせの別名や WITH の名前の列なら、中の SELECT でたどった先の列（さらに先があればその先）。
+     * 計算した値の列なら空。そのほかの列は、その列だけ。
+     */
+    private static List<Column> bases(Column col, ColumnUsages usages) {
+        List<Column> out = new ArrayList<>();
+        Set<Column> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.ArrayDeque<Column> todo = new java.util.ArrayDeque<>(List.of(col));
+        while (!todo.isEmpty()) {
+            Column c = todo.poll();
+            if (!seen.add(c)) {
+                continue;
+            }
+            List<Column> next = usages.targets(c);
+            if (next == null) {
+                if (c.getColumnName() != null && !c.getColumnName().isEmpty()) {
+                    out.add(c);
+                }
+            } else {
+                todo.addAll(next);
+            }
+        }
+        return out;
+    }
+
+    /** 文が使うテーブルに、その名前のテーブルがあるか。 */
+    private static boolean isTable(Map<String, Set<Op>> tables, String name) {
+        for (String t : tables.keySet()) {
+            if (key(t).equals(key(name))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addOp(Map<String, Set<Op>> writes, Table t, Op op, Map<String, String> aliases) {
@@ -414,6 +458,25 @@ public final class SqlAnalyzer {
         final List<Column> columnRefs = new ArrayList<>();
         /** SELECT（副問い合わせを含む）を、外側から内側の順に集める。 */
         final List<Select> selects = new ArrayList<>();
+        /** EXISTS (SELECT * ...) の SELECT。この * は列を読まない */
+        final Set<Select> existsSelects = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+
+        @Override
+        public <S> Void visit(net.sf.jsqlparser.expression.operators.relational.ExistsExpression exists, S context) {
+            if (exists.getRightExpression() instanceof ParenthesedSelect p) {
+                addExists(p.getSelect());
+            }
+            return super.visit(exists, context);
+        }
+
+        private void addExists(Select s) {
+            existsSelects.add(s);
+            if (s instanceof SetOperationList list && list.getSelects() != null) {
+                list.getSelects().forEach(this::addExists);
+            } else if (s instanceof ParenthesedSelect p) {
+                addExists(p.getSelect());
+            }
+        }
 
         @Override
         public <S> Void visit(PlainSelect plainSelect, S context) {

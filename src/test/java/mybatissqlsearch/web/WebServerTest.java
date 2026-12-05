@@ -60,6 +60,13 @@ class WebServerTest {
     }
 
     @Test
+    void pingTellsProcessIdForStop() throws Exception {
+        // stop.bat は、この pid のプロセスが終わるまで待つ
+        assertTrue(get("/api/ping", null).body().contains("\"pid\":" + ProcessHandle.current().pid()),
+                get("/api/ping", null).body());
+    }
+
+    @Test
     void rejectsOtherOrigins() throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/shutdown"))
                 .header("X-Token", token).header("Origin", "http://evil.example")
@@ -104,6 +111,9 @@ class WebServerTest {
         assertTrue(m.find(), body);
         assertEquals("0", m.group(2), body);
         assertTrue(Integer.parseInt(m.group(1)) > 0, body);
+        // 文の無いファイルも、文の数を 0 にして返す。ソースのタブにも表示できる
+        assertTrue(body.contains("{\"path\":\"config/db.properties\",\"total\":0,\"hits\":0}"), body);
+        assertEquals(200, get("/api/source?gen=" + generation() + "&path=" + enc("config/db.properties"), token).statusCode());
     }
 
     @Test
@@ -163,6 +173,61 @@ class WebServerTest {
         Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(get("/api/state", token).body());
         assertTrue(gen.find());
         return gen.group(1);
+    }
+
+    @Test
+    void sourceReturnsCallerAndMethodFiles() throws Exception {
+        String gen = generation();
+        String search = get("/api/search?q=" + enc("tenant_id"), token).body();
+        Matcher idx = Pattern.compile("\"idx\":(\\d+)").matcher(search);
+        assertTrue(idx.find(), search);
+        // 文だけを渡すと、文を書いたファイル
+        String stmt = get("/api/source?gen=" + gen + "&idx=" + idx.group(1), token).body();
+        assertTrue(stmt.contains("\"path\":\"com/example/UserMapper.xml\""), stmt);
+        assertTrue(stmt.contains("\"lang\":\"xml\""), stmt);
+        assertTrue(stmt.contains("\"text\":\"\\u003c?xml"), stmt);
+        // 呼び出し元の番号が無ければ 404、ほかの世代なら 409
+        assertEquals(404, get("/api/source?gen=" + gen + "&idx=" + idx.group(1) + "&caller=5", token).statusCode());
+        assertEquals(409, get("/api/source?gen=999&idx=" + idx.group(1), token).statusCode());
+
+        // 影響範囲のメソッドは、呼び出しの木を作ったあとに、そのメソッドのファイルと指定した行
+        assertEquals(200, get("/api/impact?gen=" + gen + "&q=" + enc("table:accounts"), token).statusCode());
+        HttpResponse<String> method = get("/api/source?gen=" + gen + "&method=0&line=3", token);
+        assertEquals(200, method.statusCode(), method.body());
+        assertTrue(method.body().contains("\"lang\":\"java\""), method.body());
+        assertTrue(method.body().contains("\"line\":3"), method.body());
+        assertEquals(404, get("/api/source?gen=" + gen + "&method=999999", token).statusCode());
+
+        // path を渡すと、読み込んだフォルダの中のそのファイル。ほかのファイルは 404
+        String provider = "com/example/AccountSqlProvider.java";
+        String byPath = get("/api/source?gen=" + gen + "&path=" + enc(provider) + "&line=49", token).body();
+        assertTrue(byPath.contains("\"path\":\"" + provider + "\""), byPath);
+        assertTrue(byPath.contains("\"line\":49"), byPath);
+        assertEquals(404, get("/api/source?gen=" + gen + "&path=" + enc("../pom.xml"), token).statusCode());
+        assertEquals(409, get("/api/source?gen=999&path=" + enc(provider), token).statusCode());
+    }
+
+    @Test
+    void definitionFindsMethodsTypesAndStatements() throws Exception {
+        String gen = generation();
+        String provider = "/api/definition?gen=" + gen + "&path=" + enc("com/example/AccountSqlProvider.java");
+        // 呼び出している行の名前は、呼び出しの先のメソッド
+        String call = get(provider + "&atLine=49&name=describe", token).body();
+        assertTrue(call.contains("\"label\":\"AccountSqlProvider.describe\""), call);
+        assertTrue(call.contains("\"line\":53"), call);
+        // クラスの名前は、クラスの宣言
+        String type = get(provider + "&atLine=14&name=Tables", token).body();
+        assertTrue(type.contains("\"kind\":\"type\",\"label\":\"com.example.Tables\",\"path\":\"com/example/Tables.java\","
+                + "\"line\":3"), type);
+        // mapper のメソッドは、メソッドの宣言と、そのメソッドの文
+        String mapper = get("/api/definition?gen=" + gen + "&path=" + enc("com/example/AccountMapper.java")
+                + "&atLine=12&name=findById", token).body();
+        assertTrue(mapper.contains("\"label\":\"AccountMapper.findById\""), mapper);
+        assertTrue(mapper.contains("\"kind\":\"statement\""), mapper);
+        assertTrue(mapper.contains("\"label\":\"AccountMapper.findById（"), mapper);
+        // 識別子でない名前は 400、ほかの世代なら 409
+        assertEquals(400, get(provider + "&atLine=49&name=" + enc("a.b"), token).statusCode());
+        assertEquals(409, get("/api/definition?gen=999&name=describe", token).statusCode());
     }
 
     @Test

@@ -206,6 +206,11 @@ public final class CallGraph {
         final Map<String, String> fields = new HashMap<>();
         final Map<String, List<Integer>> methods = new HashMap<>();
 
+        /** 型を宣言したファイルと、型の名前を書いた行 */
+        Path file;
+        String relativePath;
+        int line;
+
         TypeInfo(FileContext ctx) {
             this.ctx = ctx;
         }
@@ -344,6 +349,11 @@ public final class CallGraph {
             String fqn = t.getFullyQualifiedName().get();
             String simple = pkg.isEmpty() ? fqn : fqn.substring(pkg.length() + 1);
             TypeInfo info = types.computeIfAbsent(fqn, k -> new TypeInfo(ctx));
+            if (info.file == null) {
+                info.file = file;
+                info.relativePath = relative;
+                info.line = t.getName().getBegin().map(p -> p.line).orElse(1);
+            }
             if (t instanceof ClassOrInterfaceDeclaration c) {
                 c.getExtendedTypes().forEach(x -> info.superNames.add(x.getNameWithScope()));
                 if (!c.isInterface() && c.getExtendedTypes().isNonEmpty()) {
@@ -1472,6 +1482,115 @@ public final class CallGraph {
             }
         }
         return best;
+    }
+
+    /**
+     * 名前の定義の候補。kind は method（メソッドやコンストラクター）か type（クラスやインターフェース）。
+     * label は「クラス.メソッド」かクラスのパッケージ付きの名前、type はメソッドのクラスのパッケージ付きの名前
+     */
+    public record Definition(String kind, String label, String type, String name, Path file, String relativePath,
+                             int line) {
+    }
+
+    /** 1 つの名前から返す候補の上限 */
+    private static final int MAX_DEFINITIONS = 50;
+
+    /**
+     * file の line 行に書いた name の定義の候補。
+     *
+     * <ol>
+     *   <li>その行（無ければ同じメソッドの中）の name の呼び出しの先が分かれば、そのメソッド。
+     *       インターフェースや親クラスのメソッドなら、上書きした子クラスのメソッドも並べる</li>
+     *   <li>name がフォルダの中のクラスの名前なら、そのクラスの宣言</li>
+     *   <li>どちらも無ければ、name という名前のメソッドすべて</li>
+     * </ol>
+     */
+    public List<Definition> definitionsOf(Path file, int line, String name) {
+        Map<String, Definition> out = new LinkedHashMap<>();
+        Method from = methodAt(file, line);
+        if (from != null) {
+            List<Call> calls = callsByName.getOrDefault(name, List.of()).stream()
+                    .filter(c -> c.from() == from.id()).toList();
+            List<Call> here = calls.stream().filter(c -> c.line() == line).toList();
+            for (Call c : here.isEmpty() ? calls : here) {
+                if (c.method() >= 0) {
+                    addMethod(out, methods.get(c.method()));
+                    continue;
+                }
+                for (Method m : declaredOrInherited(c.target(), name)) {
+                    addMethod(out, m);
+                    if (!c.exact()) {
+                        overridesOf(m).forEach(o -> addMethod(out, o));
+                    }
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            types.entrySet().stream()
+                    .filter(e -> name.equals(e.getValue().simpleName) && e.getValue().file != null)
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(e -> out.putIfAbsent("type:" + e.getKey(), new Definition("type", e.getKey(), e.getKey(),
+                            name, e.getValue().file, e.getValue().relativePath, e.getValue().line)));
+        }
+        if (out.isEmpty()) {
+            for (Method m : methods) {
+                if (m.name().equals(name)) {
+                    addMethod(out, m);
+                }
+            }
+        }
+        return out.values().stream().limit(MAX_DEFINITIONS).toList();
+    }
+
+    private static void addMethod(Map<String, Definition> out, Method m) {
+        String label = m.displayName();
+        out.putIfAbsent("method:" + m.id(), new Definition("method", label, m.type(),
+                m.name(), m.file(), m.relativePath(), m.line()));
+    }
+
+    /** 型 type に宣言した name のメソッド。無ければ、親クラスやインターフェースをさかのぼって最初に見つかったもの */
+    private List<Method> declaredOrInherited(String type, String name) {
+        Deque<String> up = new ArrayDeque<>(List.of(type));
+        Set<String> seen = new HashSet<>();
+        while (!up.isEmpty()) {
+            String t = up.poll();
+            if (!seen.add(t)) {
+                continue;
+            }
+            TypeInfo info = types.get(t);
+            if (info == null) {
+                continue;
+            }
+            List<Integer> ids = info.methods.getOrDefault(name, List.of());
+            if (!ids.isEmpty()) {
+                return ids.stream().map(methods::get).toList();
+            }
+            up.addAll(info.supers);
+        }
+        return List.of();
+    }
+
+    /** m を上書きした、子クラスのメソッド（引数の数が同じもの） */
+    private List<Method> overridesOf(Method m) {
+        List<Method> out = new ArrayList<>();
+        Deque<String> down = new ArrayDeque<>(subtypes.getOrDefault(m.type(), List.of()));
+        Set<String> seen = new HashSet<>();
+        while (!down.isEmpty()) {
+            String s = down.poll();
+            if (!seen.add(s)) {
+                continue;
+            }
+            TypeInfo info = types.get(s);
+            if (info != null) {
+                for (int id : info.methods.getOrDefault(m.name(), List.of())) {
+                    if (methods.get(id).params() == m.params()) {
+                        out.add(methods.get(id));
+                    }
+                }
+            }
+            down.addAll(subtypes.getOrDefault(s, List.of()));
+        }
+        return out;
     }
 
     /** メソッドを呼んでいる場所。インターフェースや親クラスの型の変数からの呼び出しを含む */
