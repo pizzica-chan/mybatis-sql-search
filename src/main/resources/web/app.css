@@ -211,7 +211,7 @@ kbd {
 
 /* 本体 */
 .main { display: flex; min-height: 0; min-width: 0; }
-/* 文の一覧と詳細。既定では左右に並べ、layout-v では上下に並べる */
+/* SQL の一覧と詳細。既定では左右に並べ、layout-v では上下に並べる */
 .work { flex: 1; display: flex; min-width: 0; min-height: 0; }
 body.layout-v .work { flex-direction: column; }
 body.layout-v .results { width: auto; height: var(--results-h, 45%); min-width: 0; min-height: 120px; }
@@ -357,8 +357,9 @@ body.layout-v .detail { min-width: 0; min-height: 160px; }
 .crud-table td { border-bottom: 1px solid var(--border); padding: 2px 8px; }
 .crud-table td.name { max-width: 0; width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crud-table td.num { text-align: right; width: 3.5em; }
+/* 操作と句の数は札にして出すので、見出しと札を列の中央にそろえる（右に寄せると、1 文字の見出しが札の右肩に乗ってずれて見える） */
+.crud-table th:not(.name):not([data-sort="total"]), .crud-table td.num:not(.total) { text-align: center; }
 .crud-table td.total { color: var(--muted); }
-.crud-table tbody tr:hover td { background: var(--panel-2); }
 .crud-table td.none { color: var(--muted); padding: 16px 8px; }
 .crud-table tr:hover td { background: var(--panel-2); }
 .tname-btn { border: 0; background: transparent; padding: 1px 0; font-size: 13px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

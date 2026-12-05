@@ -119,6 +119,9 @@ function el(tag, attrs = {}, ...children) {
 let toastTimer = null;
 function toast(message, isError = false) {
   const t = $('toast');
+  // モーダルのダイアログ（大きく表示など）は一番手前に出るので、開いていればダイアログの中に出す
+  const host = document.querySelector('dialog[open]') || document.body;
+  if (t.parentNode !== host) host.append(t);
   t.textContent = message;
   t.classList.toggle('error', isError);
   t.classList.add('show');
@@ -2298,7 +2301,7 @@ function closeViewer() {
   if (d.open) d.close();
 }
 
-/** 文の一覧と詳細を、左右に並べるか上下に並べるか */
+/** SQL の一覧と詳細を、左右に並べるか上下に並べるか */
 function setLayout(vertical) {
   document.body.classList.toggle('layout-v', vertical);
   localStorage.setItem('layout', vertical ? 'v' : 'h');
@@ -2575,6 +2578,7 @@ function showStatement(idx, view) {
 }
 
 function showColumnsOfTable(name) {
+  closeViewer();
   $('colview-table').value = name;
   $('colview-filter').value = '';
   setListView('columns');
@@ -2582,6 +2586,7 @@ function showColumnsOfTable(name) {
 }
 
 function showColumnRow(name) {
+  closeViewer();
   $('colview-table').value = '';
   $('colview-filter').value = name;
   setListView('columns');
@@ -2589,6 +2594,7 @@ function showColumnRow(name) {
 }
 
 function showTableRow(name) {
+  closeViewer();
   $('crud-filter').value = name;
   setListView('tables');
   loadTables();
@@ -2748,7 +2754,7 @@ function onContextMenu(e) {
 function openKeyMenu() {
   let target = document.activeElement;
   if (nativeMenuArea(target)) return false;
-  // 文の一覧では、選んでいる行のメニュー
+  // SQL の一覧では、選んでいる行のメニュー
   if (target === $('results')) target = $('results').querySelector('li.selected') || target;
   const menu = menuAt(target, 0, 0, true);
   if (!menu) return false;
@@ -2820,7 +2826,8 @@ function initContextMenu() {
   window.addEventListener('blur', closeMenu);
   window.addEventListener('resize', closeMenu);
   document.addEventListener('pointerover', (e) => { if (e.pointerType === 'mouse') updateActHint(e.target); });
-  document.addEventListener('pointerleave', () => updateActHint(null));
+  // マウスが画面の外に出たら、案内を消す（pointerleave は document では起きないので、html 要素で受ける）
+  document.documentElement.addEventListener('pointerleave', () => updateActHint(null));
   // キーボードで移ったときも、フォーカスのある所の操作を案内する
   document.addEventListener('focusin', (e) => { if (!ctxMenu.contains(e.target)) updateActHint(e.target); });
 }
@@ -3494,6 +3501,8 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
+      // 大きく表示しているあいだは検索欄を押せないので、閉じてから移る
+      closeViewer();
       $('q').focus();
       $('q').select();
     } else if (e.key === 'F3') {

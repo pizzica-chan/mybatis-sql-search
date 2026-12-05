@@ -21,7 +21,7 @@
   </form>
   <div class="top-actions">
     <button type="button" id="warnings-btn" class="ghost warn" hidden data-tip="読み込んだときに見つかった、解析できなかったファイルや、MyBatis で実行するとエラーになる書き方の一覧を表示します。">警告 <span id="warnings-count"></span></button>
-    <button type="button" id="layout-btn" class="ghost" data-tip="文の一覧と詳細（SQL とソースのタブ）を、左右に並べるか、上下に並べるかを切り替えます。">上下に並べる</button>
+    <button type="button" id="layout-btn" class="ghost" data-tip="SQL の一覧と詳細（SQL とソースのタブ）を、左右に並べるか、上下に並べるかを切り替えます。">上下に並べる</button>
     <button type="button" id="settings-btn" class="ghost" data-tip="「ファイルを開く」で使うエディタのコマンドを指定します。">設定</button>
     <button type="button" id="quit-btn" class="ghost" data-tip="このアプリを終了します。">終了</button>
   </div>
@@ -82,7 +82,7 @@
   <div class="work" id="work">
   <section class="results" id="results-pane">
     <div class="view-tabs" id="list-view" role="tablist" aria-label="一覧の表示">
-      <button type="button" role="tab" data-list="statements" title="検索に一致した文の一覧">文の一覧</button>
+      <button type="button" role="tab" data-list="statements" title="検索に一致した文の一覧">SQL の一覧</button>
       <button type="button" role="tab" data-list="tables" title="検索に一致した文が、テーブルごとにどの操作をしているかの表">テーブル（CRUD）</button>
       <button type="button" role="tab" data-list="columns" title="検索に一致した文が、列ごとにどの句（WHERE や JOIN など）でその列を使っているかの表">列の使われ方</button>
       <button type="button" role="tab" data-list="impact" data-tip-title="影響範囲" data-tip="検索に一致した文を呼び出している Java のメソッドを、API やスケジュールなどの入口までさかのぼります。テーブルや列を変えるときに、影響する画面や処理を調べるのに使います。" data-tip-ex="update:users">影響範囲</button>
@@ -94,7 +94,7 @@
     <div class="pane-head">
       <button type="button" id="files-toggle" class="small" hidden data-tip="左端にファイルの一覧を表示します。">ファイル一覧</button>
       <span id="result-summary" class="summary"></span>
-      <label class="sort" id="sort-label" data-tip="文の一覧の並び順です。">並び順
+      <label class="sort" id="sort-label" data-tip="SQL の一覧の並び順です。">並び順
         <select id="sort">
           <option value="file">ファイルの順</option>
           <option value="id">namespace.id の順</option>
@@ -390,7 +390,7 @@
     <tr><td><code>file:com/example/UserMapper.xml</code><br><code>file:com/example</code></td><td>そのファイルの文、そのフォルダの下のファイルの文。読み込んだフォルダからのパスで書く。<code>file:*User*</code> のように <code>*</code> も使える</td></tr>
   </table>
   <p class="note">SQL の中の改行や連続する空白は 1 つの空白として扱うので、改行をまたぐ語句も見つかります。検索は、条件のコメントを除いた SQL に対して行います。</p>
-  <p class="note"><button type="button" id="guides-show" class="small">画面の案内を表示する</button> 一覧と詳細の上に出す、操作の案内を、隠したあとでまた表示します。</p>
+  <p class="note"><button type="button" id="guides-show" class="small">画面の案内を表示する</button> 「隠す」で隠した、一覧と詳細の上の操作の案内を、また表示します。</p>
   <p class="note">キー操作: <kbd>Ctrl+K</kbd> 検索欄へ移動、<kbd>↑</kbd> <kbd>↓</kbd> 一覧の選択を移動、<kbd>Enter</kbd> ファイルを開く（一覧で）、<kbd>F3</kbd> / <kbd>Shift+F3</kbd> 次 / 前の一致、<kbd>Esc</kbd> 検索欄を空にする、<kbd>Shift+F10</kbd> フォーカスのある所の右クリックのメニューを出す</p>
   <div class="dialog-actions">
     <button type="button" class="primary" data-close>閉じる</button>
