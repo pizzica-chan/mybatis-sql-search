@@ -345,3 +345,61 @@
   - MyBatis-Plus の `selectById` のように SQL の見つからない文の呼び出しは、どの画面にも出ず、そのテーブルが検索と CRUD 表から抜けていた。読み込みのときに見つけて警告に出し、CRUD 表、列の使われ方の表、影響範囲の件数の行に注記と「警告を見る」のボタンを出すようにした
   - Kotlin のソース、ライブラリの型を継承した mapper、MyBatis Generator の Example のクラスがあっても、読んでいないことを画面で知らせていなかった。読み込みの警告に出すようにした
   - 呼び出し元が見つからない文で、使われていないとは限らないことを、ツールチップでしか知らせていなかった。詳細の本文に出すようにした
+
+## 2026-12-06 SQL の見つからない mapper の呼び出しの検出のデバッグ
+
+- 観点: 技術的な正しさ（誤検出と漏れ）、速さ、日本語の表記、横展開
+- 範囲: 前回の変更（c0b9de1）の、SQL の見つからない mapper の呼び出しの検出（`CallerFinder`）と、ライブラリの型の検出（`LibraryMappers`）、集計の注記（`app.js`）。`@Flush`、同じ単純名の MapStruct の mapper、static メソッド、Object のメソッド、`SqlSessionDaoSupport`、MyBatis-Plus の `ServiceImpl` と `IService`、MyBatis Dynamic SQL の `CommonCountMapper` を書いたフォルダを作って確かめた。Java のファイル 3,000 個のフォルダで、読み込みの時間が変わらないことを確かめた。画面は警告の一覧、影響範囲の注記、「文から呼び出し元へ」と「呼び出しの流れ」のタブの呼び出し元が無いときの文言を確かめた。MyBatis-Flex、通用 Mapper、io.mybatis の実際のライブラリの型の名前は確かめていない
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 7 件。6 件を直した（この記録と同じコミット）。1 件は直さない（理由: `JdbcTemplate` の `update` などに `com.example.UserMapper.x` のような文の id の形の文字列を渡すと、SQL の見つからない文の id として警告に出る。SQL の文字列はこの形にならないので、実際のコードではまず起きない）
+  - MyBatis の `@Flush` を付けたメソッドの呼び出しを、SQL の見つからない mapper の呼び出しとして警告していた
+  - mapper と同じ単純名のほかのクラス（MapStruct の `UserMapper`）を、import せずに同じパッケージから使う呼び出しを、mapper の呼び出しとして扱っていた。SQL の見つからない呼び出しとして警告し、文と同じ名前のメソッドなら呼び出し元にも数えていた
+  - MyBatis-Plus の `IService` を継承したインターフェースを、ライブラリの mapper として扱い、そのメソッドの呼び出しを SQL の見つからない mapper の呼び出しにしていた。サービスの型として別の警告に分けた
+  - MyBatis-Plus の `ServiceImpl` を継承したクラスの `baseMapper.selectById(id)` と `getBaseMapper().selectList(null)` を、SQL の見つからない呼び出しとして見つけられなかった
+  - MyBatis Dynamic SQL の mapper の default メソッドが `this::count` で呼ぶ `CommonCountMapper` の文を、default メソッドと同じ名前なので除いていた
+  - CRUD 表などの注記は SQL の見つからない呼び出しが無いと出ないので、`IService` のメソッドしか使わないプロジェクトでは何も出なかった。ライブラリの型を継承した mapper かサービスのクラスがあれば、注記を出すようにした
+
+## 2026-12-06 調べ漏れの知らせが届かない画面と出力のデバッグ
+
+- 観点: 調べ漏れの知らせ（警告と注記）が、結果を見る画面と、結果を貼った先で読む人に届くか。日本語の表記、横展開
+- 範囲: SQL の一覧、`called:no` の絞り込み、影響範囲の「Markdown をコピー」、CRUD 表・列の使われ方の表・影響範囲の注記（`app.js`、`index.html`、`app.css`）と、読めなかったファイルの数（`LoadResult`、`WebServer`）。画面は SQL の一覧の注記と `called:no` の注意、影響範囲の Markdown を確かめた。CSV の出力とコマンドライン（`cli.bat`）は対象外にした（コマンドラインは警告を標準エラーに出す）
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 4 件。4 件を直した（この記録と同じコミット）
+  - いちばん使う SQL の一覧に、一覧に入っていない文（ライブラリが作る文、Kotlin のソースの文など）があることの注記が無かった。一覧の上に 1 行で出し、押すと理由を読めるようにした
+  - `called:no` で絞り込んだ一覧に、使われていないとは限らないことの注意が無かった
+  - 影響範囲の「Markdown をコピー」で貼った先では、呼び出し元が見つからない文の注意と、経路に入っていない呼び出しがあることが分からなかった
+  - 解析できない mapper XML や Java のソースがあっても、CRUD 表などの注記に出なかった。その文や呼び出しは結果から抜けるので、読めなかったファイルの数を注記に出すようにした
+
+## 2026-12-06 ライブラリが作る文の注記の出し方の見直し
+
+- 観点: 利用者の指摘（「MyBatis Dynamic SQL、MyBatis-Plus が作る文（SQL がソースに無い文）の経路は、ここに入っていません。」の注記が毎回入るか）。技術的な正しさ（MyBatis-Plus のテーブル名の決め方）、日本語の表記
+- 範囲: 注記を出す条件（`app.js` の `gapText`、`WebServer` の `gaps`、`SearchQuery.mayUseTable`）と、エンティティからのテーブルの推定（`LibraryMappers`、`ConfigProperties`）。MyBatis-Plus のテーブル名の規則は、MyBatis-Plus のソース（`TableInfoHelper`、`StringUtils.camelToUnderline`、`TableName`）で確かめた。Spring Boot の設定のキー（`mybatis-plus.global-config.db-config.table-prefix`）は、ソースでは確かめていない。MyBatis-Flex、通用 Mapper、io.mybatis のテーブル名の規則は確かめていないので、推定しない
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 1 件。1 件を直した（この記録と同じコミット）
+  - ライブラリの型を継承した mapper かサービスのクラスがあると、検索と関係なく、すべての画面と Markdown に同じ注記が出ていた。毎回出る注記は読まれなくなり、本当に漏れがあるときに見落とされる。MyBatis-Plus の文はエンティティからテーブルを推定し、テーブルを指定した検索では、そのテーブルと一致するときだけ注記に数えるようにした。SQL の見つからない mapper の呼び出しの数も、同じ規則で数える
+
+## 2026-12-06 MyBatis-Plus の文のテーブルの推定のデバッグ
+
+- 観点: 技術的な正しさ（テーブルを指定した検索で、関係のある注記が消える漏れ）、日本語の表記、横展開
+- 範囲: 前回の変更の、MyBatis-Plus の文のテーブルの推定（`LibraryMappers`、`ConfigProperties`）と注記の数え方（`WebServer` の `gaps`、`SearchQuery`）、警告の文言（`MapperScanner`）。宣言したメソッド、Wrapper の副問い合わせ、mybatis-plus-join、設定ファイルが複数あるとき、schema を書いたフォルダを作って確かめた。schema の付け方、`BaseMapper` のメソッド、Wrapper のメソッドは MyBatis-Plus のソース（3.0 のブランチの `TableInfoHelper`、`GlobalConfig`、`BaseMapper`、`Func`、`Join`、`Update`）で、mybatis-plus-join の型のパッケージは、そのソース（`MPJBaseMapper`、`JoinMapper`）で確かめた。画面での表示は確かめていない（注記の文言と出し方は前回から変えていない）
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 5 件。5 件を直した（この記録と同じコミット）
+  - mapper に書いた、XML も注釈も無いメソッドの呼び出しにも、エンティティのテーブルを当てていた。ライブラリが作る文ではないので、ほかのテーブルを使うことがある。`BaseMapper` のメソッドの呼び出しだけにテーブルを当てるようにし、警告でもライブラリが作る文と分けて書くようにした
+  - Wrapper の `inSql` や `apply` に書いた SQL のテーブル（副問い合わせの `orders` など）を見ていなかった。`table:orders` の検索で、その文の注記が出なかった
+  - mybatis-plus-join の `MPJBaseMapper` を継承した mapper を、ライブラリの型として見つけていなかった。`selectJoinList` などの呼び出しを、警告にも注記にも出さなかった
+  - `application.yml` と `application-prod.yml` で `table-prefix` が違うとき、先に読んだファイルの値で推定していた。どちらを使うかは起動のしかたで決まるので、推定しないようにした。Java のコードと Spring の XML で設定したときも同じにした
+  - `@TableName` と `db-config` の schema を、テーブル名の前に付けていなかった
+
+## 2026-12-06 c0b9de1 からの変更のセルフレビューとデバッグ
+
+- 観点: 日本語の表記、技術的な正しさ（調べ漏れの注記が消える漏れ）、横展開
+- 範囲: c0b9de1 からのコミットしていない変更のすべて（`CallerFinder`、`LibraryMappers`、`ConfigProperties`、`MapperScanner`、`SearchQuery`、`WebServer`、`app.js`、README、テスト）。画面では SQL の一覧の注記（`table:orders`、`table:customers`、`-called:yes`）と警告の一覧の文言を確かめた。CRUD 表と影響範囲は、サーバーが返す注記の値だけを確かめ、画面は見ていない。ドキュメントのコメントの置き場所の誤りは、変更していないファイル（`CallGraph`、`WebServer`）も直した
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 6 件。6 件を直した（この記録と同じコミット）
+  - 1 つの `application.yml` の中で、`---` で区切ったプロファイルごとに `table-prefix` が違うと、最初の値で推定していた
+  - `db-config: { table-prefix: t_ }` のように 1 行に書いた設定を読まずに、既定の規則でテーブル名を推定していた
+  - `bootstrap.yml` を読んでいなかったので、Nacos などの設定サーバーから設定を読むプロジェクトでも推定していた。手元のファイルでは値が分からないので、推定しないようにした
+  - SQL の一覧の `called:no` の注意を、そのときの検索窓の文字から決めていたので、検索窓を書き換えてから一覧の表示を切り替えると、検索した条件と合わなくなった。`-called:yes` の検索でも注意を出すようにした
+  - `app.js` の `gapText` と `CallerFinder` の `inheritedMapperName` で、前の関数のドキュメントのコメントが新しく足した関数の上に残っていた
+  - 変更していない `CallGraph`、`WebServer`、`app.js` にも、ドキュメントのコメントが 2 つ重なった所や、別の宣言の上に離れて残った所があった
+

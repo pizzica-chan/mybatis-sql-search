@@ -180,6 +180,22 @@ public final class JavaSources {
         return Optional.empty();
     }
 
+    /**
+     * パッケージのフォルダに、その単純名のファイルがあるか。ファイルの場所だけで決め、ファイルは読まない。
+     * パッケージの無いファイルでは、読み込んだフォルダの直下のファイルだけを見る
+     */
+    public boolean hasTypeFile(String pkg, String simpleName) {
+        String dir = pkg.replace('.', '/');
+        for (Path f : bySimpleName.getOrDefault(simpleName, List.of())) {
+            Path parent = f.getParent();
+            String rel = parent == null ? "" : root.relativize(parent).toString().replace('\\', '/');
+            if (pkg.isEmpty() ? rel.isEmpty() : rel.equals(dir) || rel.endsWith("/" + dir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 単純名でクラスを探す。同じ名前のクラスが複数あるときは、パッケージ名が近いものを優先する。 */
     public Optional<TypeLocation> findType(String simpleName, String preferPackage) {
         List<Path> files = bySimpleName.getOrDefault(simpleName, List.of());

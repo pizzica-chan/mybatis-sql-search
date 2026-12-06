@@ -84,6 +84,8 @@ class WebServerTest {
         assertTrue(body.contains("\"unresolvedCalls\":0"), body);
         assertTrue(body.contains("\"exampleClasses\":0"), body);
         assertTrue(body.contains("\"kotlinFiles\":0"), body);
+        assertTrue(body.contains("\"libraries\":[]"), body);
+        assertTrue(body.contains("\"unreadableFiles\":"), body);
         assertTrue(body.contains("\"recentFolders\":[\""), body);
     }
 

@@ -201,7 +201,7 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 ### 呼び出し元
 
-文の詳細に、その文を呼び出している Java のコード（ファイル、行、メソッド）を表示します。呼び出し元を押すと、右の欄の「ソース」のタブにそのファイルを色付けして表示し、呼び出している行に移ります（[ソースのタブ](#ソースのタブ)）。検索欄に `called:no` と書くと、呼び出しの見つからない文に絞り込めます。
+文の詳細に、その文を呼び出している Java のコード（ファイル、行、メソッド）を表示します。呼び出し元を押すと、右の欄の「ソース」のタブにそのファイルを色付けして表示し、呼び出している行に移ります（[ソースのタブ](#ソースのタブ)）。検索欄に `called:no` と書くと、呼び出しの見つからない文に絞り込めます。絞り込むと、一覧の上に、使われていないとは限らないことの注意を表示します。
 
 見つけるのは、次の 2 つの書き方です。
 
@@ -215,11 +215,11 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
   - id の前に namespace を付けて渡す DAO（`session.selectList(namespace + "." + id, p)`）では、呼び出した DAO の型から namespace の値を探し、その mapper の文の呼び出しにする（`orderDao.list("findByUser", p)` なら `OrderMapper.findByUser`）。namespace の値として読むのは、フィールドの初期値、子クラスが `super(session, "com.example.OrderMapper")` や `super(session, OrderMapper.class.getName())` で渡す値、子クラスが `super(OrderMapper.class)` で渡した型を親クラスが `mapper.getName()` で namespace にする値、子クラスのメソッドが返す値（`protected String namespace() { return "com.example.OrderMapper"; }`）、定数。id を組み立てる同じクラスのメソッド（`session.selectList(statement(id), p)` の `statement(id)` が `namespace() + "." + id` を返す）も読む。`JdbcTemplate` や Hibernate の `Session` のように、import から MyBatis ではないと分かる型の同じ名前のメソッド（`update` など）に渡すメソッドは、共通の DAO としない
   - namespace の値が決まらないとき（親クラスの型の変数 `BaseDao dao` からの呼び出しや、setter や設定ファイルで namespace を入れる DAO）は、漏れを防ぐため、その id で終わる文をすべて呼び出し先の候補にし、「namespace 不明」の印を付ける。印の付いた呼び出しはその文を呼ぶとは限らない。`called:no` の絞り込みでは印の付いた呼び出しも呼び出しとして数える
 
-型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。`var m = userMapper;` のようにほかの変数やフィールドを入れた変数はその変数の宣言の型にし、`for (var m : mappers)` の `m` は `mappers` の型引数か配列の要素の型にします。`o instanceof UserMapper m` や `case UserMapper m ->` のパターンの変数は書いた型にし、配列の要素（`mappers[0]`）は配列の要素の型、条件演算子（`(admin ? adminMapper : userMapper)`）は型の分かる方の型にします。型を書かないラムダの引数は、`mappers.forEach(m -> m.findById(1))` の `List<UserMapper> mappers` のように、変数の型引数の型にします。`Consumer<UserMapper> c = m -> ...` のように関数型の変数に入れるラムダと、`execute(UserMapper.class, m -> ...)` のように型の `.class` と一緒にメソッドに渡すラムダも、その型にします。MyBatis-Plus の `ServiceImpl<UserMapper, User>` のように、親クラスの型引数に mapper を 1 つ書いたクラスでは、宣言の見えない `baseMapper` や `getBaseMapper()` からの呼び出しを、その mapper の呼び出しとします。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。逆に、継承元のインターフェースの型の変数（`BaseMapper<?> m` の `m.findById(id)`）や継承元の default メソッドからの呼び出しは、MyBatis が実行時の mapper の namespace から文を探すので、継承元を継承した mapper のうち同じ id の文を持つものすべての呼び出しとして数えます。型変数で宣言した変数（`class AbstractCrudService<M extends BaseMapper<T>, T>` の `M mapper`、`<M extends BaseMapper<?>> void f(M m)` の `m`）も同じに数え、子クラスが型引数を書いていれば（`class ItemService extends AbstractCrudService<ItemMapper, Item>`）、その型引数の mapper だけの呼び出しにします。親クラスで宣言したフィールドは親クラスの宣言から型を決めます。親クラスが読み込んだフォルダの外にあるときは、`userMapper` のような名前から `UserMapper` と推定します。リフレクションや、メソッドの戻り値から id を組み立てて渡す呼び出し（`session.selectList(idOf(type))`）は見つけられないので、`called:no` の文が使われていないとは限りません。
+型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。`var m = userMapper;` のようにほかの変数やフィールドを入れた変数はその変数の宣言の型にし、`for (var m : mappers)` の `m` は `mappers` の型引数か配列の要素の型にします。`o instanceof UserMapper m` や `case UserMapper m ->` のパターンの変数は書いた型にし、配列の要素（`mappers[0]`）は配列の要素の型、条件演算子（`(admin ? adminMapper : userMapper)`）は型の分かる方の型にします。型を書かないラムダの引数は、`mappers.forEach(m -> m.findById(1))` の `List<UserMapper> mappers` のように、変数の型引数の型にします。`Consumer<UserMapper> c = m -> ...` のように関数型の変数に入れるラムダと、`execute(UserMapper.class, m -> ...)` のように型の `.class` と一緒にメソッドに渡すラムダも、その型にします。MyBatis-Plus の `ServiceImpl<UserMapper, User>` のように、親クラスの型引数に mapper を 1 つ書いたクラスでは、宣言の見えない `baseMapper` や `getBaseMapper()` からの呼び出しを、その mapper の呼び出しとします。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルと、そのクラスと同じパッケージのファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。逆に、継承元のインターフェースの型の変数（`BaseMapper<?> m` の `m.findById(id)`）や継承元の default メソッドからの呼び出しは、MyBatis が実行時の mapper の namespace から文を探すので、継承元を継承した mapper のうち同じ id の文を持つものすべての呼び出しとして数えます。型変数で宣言した変数（`class AbstractCrudService<M extends BaseMapper<T>, T>` の `M mapper`、`<M extends BaseMapper<?>> void f(M m)` の `m`）も同じに数え、子クラスが型引数を書いていれば（`class ItemService extends AbstractCrudService<ItemMapper, Item>`）、その型引数の mapper だけの呼び出しにします。親クラスで宣言したフィールドは親クラスの宣言から型を決めます。親クラスが読み込んだフォルダの外にあるときは、`userMapper` のような名前から `UserMapper` と推定します。リフレクションや、メソッドの戻り値から id を組み立てて渡す呼び出し（`session.selectList(idOf(type))`）は見つけられないので、`called:no` の文が使われていないとは限りません。
 
 呼び出し元が見つからない文の詳細には、「呼び出し元: Java のコードには見つかりません。」に続けて、見つけられない呼び出し（リフレクション、メソッドの戻り値から組み立てた文の id、Kotlin のソースからの呼び出し）を書いた注意を表示します。「呼び出しの流れ」のタブと、影響範囲の「文から呼び出し元へ」にも、呼び出し元が見つからないときは同じ注意を表示します。
 
-mapper の型の変数から、読み込んだ文に無いメソッドを呼んでいる所（MyBatis-Plus の `BaseMapper` を継承した `userMapper.selectById(id)` など）と、SqlSession に渡した文字列の id で、読み込んだ文に無いものは、「SQL の見つからない mapper の呼び出し」として警告に出します（[警告](#警告)）。mapper インターフェースの default メソッドと、`toString` のような Object のメソッドの呼び出しは除きます。
+mapper の型の変数から、読み込んだ文に無いメソッドを呼んでいる所（MyBatis-Plus の `BaseMapper` を継承した `userMapper.selectById(id)` など）と、SqlSession に渡した文字列の id で、読み込んだ文に無いものは、「SQL の見つからない mapper の呼び出し」として警告に出します（[警告](#警告)）。MyBatis-Plus の `ServiceImpl<UserMapper, User>` を継承したクラスの `baseMapper.selectById(id)` と `getBaseMapper().selectList(null)`、MyBatis Dynamic SQL の mapper の default メソッドに書いた `this::count`（`CommonCountMapper` の文）も含みます。mapper インターフェースの default メソッド、MyBatis の `@Flush` を付けたメソッド、`toString` のような Object のメソッドの呼び出しは除きます。
 
 resultMap に書いたネストした select（`<association select="...">`、`<collection select="...">`、`<discriminator>` の `<case select="...">`、`<constructor>` の `<arg select="...">`、Java の `@One(select = ...)`、`@Many(select = ...)`、`@Arg(select = ...)`）で実行する文には、その resultMap を使う文の呼び出し元も表示します。`extends` で継承した resultMap と、`<association resultMap="...">` や Java の `@Many(resultMap = ...)` のように入れ子にした resultMap の中の select も読みます。resultMap を使う文とは、`resultMap` 属性か Java の `@ResultMap` でその resultMap を指定した文のことです（Java の `@Results(id = "...")` で名前を付けた resultMap を含む）。この呼び出し元には、コードが呼ぶ文を「UserMapper.findUserWithRoles（resultMap）」のような印で添えます。`called:no` の絞り込みでも、この呼び出し元を数えます。
 
@@ -297,7 +297,7 @@ Map や Entity を渡すときは、`${orderBy}` に Map のキー `orderBy` の
 - 「呼び出し元が見つからないメソッド」には、さかのぼった先で呼び出し元が見つからないメソッドを表示する。JSP やほかのモジュールから呼ぶメソッド、リフレクションで呼ぶメソッドなどがここに入る
 - 「呼び出し元が見つからないメソッド」のうち、private のメソッドには「private」の印を付け、見出しに「うち private 2」のようにその数を書く。private のメソッドは同じクラスの中からしか呼べないので、呼び出し元が見つからなければ、使われていない可能性が高い。ただし、直列化の `readObject` のように JVM が呼ぶメソッドや、フレームワークがアノテーションを見てリフレクションで呼ぶメソッドは、コードに呼び出しが無くても呼ばれる。Markdown ではメソッドの名前のあとに、CSV では入口の種類の列に「private」と書く（CSV の「文から呼び出し元へ」の行では、印の列に書く）
 - 「文から呼び出し元へ」では文から 1 段ずつ呼び出し元を開いてたどれる
-- 「Markdown をコピー」を押すと、入口と経路を Markdown でコピーする。「文から呼び出し元へ」の木も入れ子のリストにして入れる。Issue やレビューのコメントに貼れる
+- 「Markdown をコピー」を押すと、入口と経路を Markdown でコピーする。「文から呼び出し元へ」の木も入れ子のリストにして入れる。Issue やレビューのコメントに貼れる。呼び出し元が見つからない文の注意と、経路に入っていない呼び出しがあることの注記（[警告](#警告)）も、末尾に「※」で入れる
 - Markdown と CSV の「文から呼び出し元へ」では、1 つの文の木に同じメソッドが 2 回目に出てきたときは、そのメソッドの呼び出し元を書かずに「呼び出し元は上と同じ」と書く。行の数は Markdown では 3,000 行まで、CSV では 100,000 行までにする
 
 呼び出し先は「呼び出し元」と同じく、型を厳密には調べず、変数を宣言した型の名前と import から決めます。そのうえで、次のようにたどります。
@@ -415,11 +415,25 @@ Map や Entity を渡すときは、`${orderBy}` に Map のキー `orderBy` の
 このツールが読まないもので、調べ漏れにつながるものも警告に出します。
 
 - Kotlin のソース（`.kt`）。その中に書いた mapper の SQL と mapper の呼び出しは、一覧、呼び出し元、影響範囲に出ない
-- MyBatis-Plus、MyBatis-Flex、通用 Mapper（tk.mybatis）、MyBatis Mapper（io.mybatis）、MyBatis Dynamic SQL の型を継承した mapper。継承するだけでライブラリが作る文（MyBatis-Plus の `selectById` など）は、SQL がソースに無いので、一覧と CRUD 表に出ない
+- MyBatis-Plus、mybatis-plus-join、MyBatis-Flex、通用 Mapper（tk.mybatis）、MyBatis Mapper（io.mybatis）、MyBatis Dynamic SQL の型を継承した mapper。継承するだけでライブラリが作る文（MyBatis-Plus の `selectById` など）は、SQL がソースに無いので、一覧と CRUD 表に出ない
 - MyBatis Generator の Example のクラス。Example で組み立てる条件（`andNameEqualTo` など）の列は、SQL に `${criterion.condition}` としか書かれないので、列の検索と列の使われ方の表に出ない
+- MyBatis-Plus の `IService` と `ServiceImpl` を継承したクラス。継承したメソッド（`getById`、`list`、`save` など）はライブラリの中で mapper の文を呼ぶので、その呼び出しは呼び出し元、影響範囲、CRUD 表に出ない
 - SQL の見つからない mapper の呼び出し（[呼び出し元](#呼び出し元)）。mapper ごとに、呼んでいるメソッドと呼んでいる所を書く。この呼び出しで使うテーブルは検索と CRUD 表に出ない
 
-SQL の見つからない mapper の呼び出しがあると、CRUD 表、列の使われ方の表、影響範囲の上の件数の行に「SQL の見つからない mapper の呼び出しが 6 か所あります」のような注記と「警告を見る」のボタンを表示します。Kotlin のソースがあるときと、列の使われ方の表で Example のクラスがあるときも、注記を表示します。
+SQL の見つからない mapper の呼び出しがあると、CRUD 表、列の使われ方の表、影響範囲の上の件数の行に「SQL の見つからない mapper の呼び出しが 6 か所あります」のような注記と「警告を見る」のボタンを表示します。読めなかったファイル（解析できない mapper XML や Java のソースなど）があるとき、ライブラリの型を継承した mapper かサービスのクラスがあるとき（「MyBatis-Plus が作る文（SQL がソースに無い文）のテーブルは、ここに入っていません。」）、Kotlin のソースがあるとき、列の使われ方の表で Example のクラスがあるときも、注記を表示します。SQL の一覧の上には「この一覧に入っていない文があります。」と表示し、押すと同じ注記を読めます。
+
+MyBatis-Plus の型を継承した mapper とサービスのクラスでは、ライブラリが作る文が使うテーブルを、型引数のエンティティから MyBatis-Plus と同じ規則で推定します。エンティティの `@TableName` の名前か、無ければクラス名を小文字とアンダースコアにした名前（`UserInfo` なら `user_info`）を使い、`application.yml` などの `mybatis-plus.global-config.db-config.table-prefix` を前に付けます（`@TableName` に名前を書いたときは、`keepGlobalPrefix = true` のときだけ付ける）。schema（`@TableName` の `schema` か、`db-config` の `schema`）があれば、`app.users` のように前に付けます。Wrapper の `inSql` や `apply`、`exists` などに書いた SQL の `from` と `join` の後ろのテーブルも、MyBatis-Plus の文が使うテーブルとします。どの Wrapper をどの mapper に渡すかは調べないので、すべての MyBatis-Plus の文がこれらのテーブルを使うものとします。テーブルを指定した検索（`table:users`、`update:users`、`where:users.email` など）では、これらのテーブルと一致するものだけを注記に数えます。テーブルを指定しない検索と、テーブルを推定できない次のものは、いつも数えます。
+
+- エンティティのソースが無いもの
+- `db-config` の `table-format` を設定したとき
+- `application.yml` と `application-prod.yml` のように、設定ファイルによって `db-config` の値が違うとき。1 つの `application.yml` の中で、`---` で区切ったプロファイルごとに値が違うときと、`db-config: { table-prefix: t_ }` のように 1 行に書いたときも、値が分からないので推定しない
+- `bootstrap.yml` や `spring.config.import` で、Nacos などの設定サーバーから設定を読むとき
+- Java のコード（`setTablePrefix` など）か Spring の XML でテーブル名の作り方を設定したときと、動的なテーブル名（`DynamicTableNameInnerInterceptor`）を使うとき
+- Wrapper に変数の SQL を渡したときと、`"select id from " + table` のようにテーブル名を足して SQL を組み立てたとき
+- mapper に書いたメソッド（XML も注釈も無いメソッド）と、`BaseMapper` に無いメソッドの呼び出し
+- MyBatis-Plus 以外のライブラリ（mybatis-plus-join の `selectJoinList` など）の文と、SqlSession に渡した文字列の id
+
+推定したテーブルは警告の一覧に「UserMapper: users」の形で出すので、実際のテーブルと違うときは、そこで分かります。推定できないときは、その理由と見つけた場所を警告に書きます。
 
 ## コマンドラインで使う
 
@@ -442,7 +456,7 @@ SQL の見つからない mapper の呼び出しがあると、CRUD 表、列の
 - テーブルを付けずに書いた列は、その列を書いた SELECT（副問い合わせ）の FROM と JOIN に書いたものがテーブル 1 つだけのとき、そのテーブルの列とする。2 つ以上書いたときは「?.列」になり、`where:users.email` のようにテーブルを付けた条件には一致しない（`where:email` なら一致する）。UPDATE の SET の左辺は、FROM にほかのテーブルを書いても、更新するテーブルの列とする（MySQL の `UPDATE a JOIN b SET ...` は、b の列も更新できるので除く）
 - FROM の副問い合わせと WITH の名前の列（`(SELECT uid FROM orders) o` の `o.uid`）は、中の SELECT で同じ名前の項目をたどり、元のテーブルの列（`orders.uid`）として数える。`SUM(x) AS s` のような計算した値の項目は列に数えない。中の SELECT が `SELECT *` なら中のテーブルの列とし、中にテーブルを 2 つ以上書いたときは「?.列」になる
 - 副問い合わせの中の列は副問い合わせの中の句と、副問い合わせを書いた外側の句の両方に数える。`WHERE id IN (SELECT user_id FROM orders)` の `orders.user_id` は SELECT と WHERE になる
-- Kotlin のソースと、jar の中の mapper は読まない。MyBatis-Plus の `BaseMapper` の `selectById` のように、ライブラリが起動時に作る文も、ソースに SQL が無いので一覧に出ない。Kotlin のソースと、ライブラリの型を継承した mapper は警告に出し、ライブラリが作る文を呼んでいる所は「SQL の見つからない mapper の呼び出し」の警告に出す。jar の中にしかない mapper では、その型の変数からの呼び出しを見つけられず、SqlSession に文字列で渡した id だけを警告に出す
+- Kotlin のソースと、jar の中の mapper は読まない。MyBatis-Plus の `BaseMapper` の `selectById` のように、ライブラリが起動時に作る文も、ソースに SQL が無いので一覧に出ない。Kotlin のソースと、ライブラリの型を継承した mapper とサービスのクラスは警告に出し、ライブラリが作る文を呼んでいる所は「SQL の見つからない mapper の呼び出し」の警告に出す。jar の中にしかない mapper では、その型の変数からの呼び出しを見つけられず、SqlSession に文字列で渡した id だけを警告に出す
 - MyBatis Dynamic SQL の `SqlProviderAdapter` を使う文（MyBatis Generator の MyBatis3DynamicSql で作る `selectMany` など）は、呼び出し元が Java で組み立てた SQL を実行するので、SQL とテーブルを表示しない。「注意」にその旨を表示する
 - 継承元のインターフェースに書いたアノテーションの文は、MyBatis では継承した mapper ごとに `UserMapper.selectAll` のような id で登録されるが、ここでは継承元の namespace の文として 1 つだけ表示する。継承した mapper の型や文字列の id からの呼び出しは、この文の呼び出し元にまとめる
 - iBATIS 2 の SQL マップ（`<sqlMap>` の XML）は読まない。見つけたときは警告に出す

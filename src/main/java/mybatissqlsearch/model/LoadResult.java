@@ -2,6 +2,7 @@ package mybatissqlsearch.model;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * フォルダを読み込んだ結果。
@@ -17,9 +18,24 @@ import java.util.List;
  * @param unresolvedCalls SQL の見つからない mapper の呼び出し（ライブラリが作る文や、jar の中の mapper の文を呼ぶ所）
  * @param exampleClasses  MyBatis Generator の Example のクラスの数（Example で書く条件の列は数えられない）
  * @param kotlinFiles     読まなかった Kotlin のソースの数
+ * @param libraryTypes    継承するだけで文を作るライブラリ（MyBatis-Plus など）の型を継承した mapper とサービスのクラス
  */
 public record LoadResult(Path root, List<SqlStatement> statements, int mapperFiles, int javaFiles,
                          List<String> warnings, List<Path> sourceFiles, List<XmlBean> xmlBeans,
                          List<Path> allFiles, List<UnresolvedCall> unresolvedCalls,
-                         int exampleClasses, int kotlinFiles) {
+                         int exampleClasses, int kotlinFiles, List<LibraryType> libraryTypes) {
+
+    /** ライブラリの型を継承した mapper かサービスのクラスがある、ライブラリの名前（名前の順） */
+    public List<String> libraries() {
+        return libraryTypes.stream().map(LibraryType::library).distinct().sorted().toList();
+    }
+
+    /** 読めなかったファイルの警告（MapperScanner、JavaSources、JavaMapperReader が出す文言） */
+    private static final Pattern UNREADABLE = Pattern.compile(": (?:読み込めません|XML として解析できません"
+            + "|Java のソースとして解析できません|Java のソースを解析できません|iBATIS 2 の SQL マップ)");
+
+    /** 読めなかったファイル（読み込めない、解析できない mapper XML と Java のソース、iBATIS 2 の SQL マップ）の警告の数 */
+    public long unreadableFiles() {
+        return warnings.stream().filter(w -> UNREADABLE.matcher(w).find()).count();
+    }
 }

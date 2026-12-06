@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="p.m.BrokenMapper">
+  <select id="a">SELECT 1 FROM t
+</mapper>

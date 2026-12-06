@@ -1,0 +1,13 @@
+mybatis-plus:
+  global-config:
+    db-config:
+      table-prefix: t_
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+mybatis-plus:
+  global-config:
+    db-config:
+      table-prefix: p_

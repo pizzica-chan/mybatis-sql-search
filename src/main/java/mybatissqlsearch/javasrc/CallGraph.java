@@ -176,8 +176,7 @@ public final class CallGraph {
                                String qualifier) {
     }
 
-    /** import とパッケージ。型の名前を解決するのに使う */
-    /** statics は import static の名前（w.s.Core.util、w.s.Core.* は w.s.Core.*） */
+    /** import とパッケージ。型の名前を解決するのに使う。statics は import static の名前（w.s.Core.util、w.s.Core.* は w.s.Core.*） */
     private record FileContext(String pkg, List<String> singles, List<String> stars, Map<String, String> local,
                                List<String> statics) {
     }
@@ -247,9 +246,10 @@ public final class CallGraph {
         }
     }
 
-    /** 呼び出し先の型の決め方 */
-    /** 呼び出し先の型の決め方。RETURN は、ほかのメソッドの戻り値（getService().find() の getService()）の型 */
-    /** MEMBER は、ほかのオブジェクトのフィールド（holder.service）。name がフィールドの名前、inner がそのオブジェクトの式 */
+    /**
+     * 呼び出し先の型の決め方。RETURN は、ほかのメソッドの戻り値（getService().find() の getService()）の型。
+     * MEMBER は、ほかのオブジェクトのフィールド（holder.service）。name がフィールドの名前、inner がそのオブジェクトの式
+     */
     private enum Receiver { SELF, SUPER, TYPE, FIELD, RETURN, MEMBER }
 
     private record RawCall(int from, int line, Receiver kind, String name, FileContext ctx, String owner,

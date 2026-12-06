@@ -40,6 +40,17 @@ final class ConfigProperties {
     private final Map<String, String> values = new LinkedHashMap<>();
     /** Spring で渡した値。mybatis-config.xml の値より優先する */
     private final Map<String, String> spring = new LinkedHashMap<>();
+    /**
+     * MyBatis-Plus のテーブル名の設定（mybatis-plus.global-config.db-config の table-prefix など）。
+     * キーは db-config より後ろを、小文字にして - と _ を除いたもの（tableprefix）
+     */
+    private final Map<String, String> mybatisPlus = new LinkedHashMap<>();
+    /**
+     * MyBatis-Plus のテーブル名の作り方が分からない理由（分かるときは null）。設定ファイルによって値が違う（application.yml と
+     * application-prod.yml など、どれを使うかは起動のしかたで決まる）、YAML を読まない書き方で書いた、設定サーバーから
+     * 設定を読む、Spring の XML の設定ファイルで設定しているとき
+     */
+    private String mybatisPlusUnknown;
     private final List<Path> propertyFiles;
     private final Path root;
     private final Consumer<String> warn;
@@ -52,6 +63,40 @@ final class ConfigProperties {
 
     Map<String, String> values() {
         return values;
+    }
+
+    private static final String MYBATIS_PLUS_DB_CONFIG = "mybatisplus.globalconfig.dbconfig.";
+    private static final String MYBATIS_PLUS_GLOBAL_CONFIG = "mybatisplus.globalconfig";
+    /** 設定を設定サーバーから読むときのキー（relaxedKey の形） */
+    private static final List<String> CONFIG_SERVER = List.of("spring.cloud.nacos.config.", "spring.cloud.config.uri",
+            "spring.cloud.consul.config.", "apollo.meta", "apollo.bootstrap.");
+    private static final java.util.regex.Pattern CONFIG_SERVER_IMPORT =
+            java.util.regex.Pattern.compile("(?i)\\b(?:nacos|configserver|consul|apollo):");
+    /** YAML の、1 つのファイルの中で値が違うキーと、読まない書き方（{ }、| など）で書いたキー（loadYaml で集める） */
+    private final java.util.Set<String> yamlUnread = new java.util.LinkedHashSet<>();
+
+    /** Spring はキーの - と _ と大文字小文字の違いを同じキーとして扱う */
+    private static String relaxedKey(String key) {
+        return key.toLowerCase(Locale.ROOT).replace("-", "").replace("_", "");
+    }
+    private static final java.util.regex.Pattern MYBATIS_PLUS_XML_NAMING = java.util.regex.Pattern.compile(
+            "name\\s*=\\s*[\"'](?:tablePrefix|tableFormat|tableUnderline|schema)[\"']");
+
+    /**
+     * application.yml などに書いた、MyBatis-Plus がエンティティからテーブル名を作る設定。
+     * table-format を書いたとき、値に ${...} を書いたときと、mybatisPlusUnknown の理由があるときは、
+     * テーブル名を推定できないものとする
+     */
+    mybatissqlsearch.javasrc.LibraryMappers.TableNaming mybatisPlusNaming() {
+        String prefix = mybatisPlus.getOrDefault("tableprefix", "");
+        String underline = mybatisPlus.getOrDefault("tableunderline", "true");
+        String schema = mybatisPlus.getOrDefault("schema", "");
+        String reason = mybatisPlusUnknown != null ? mybatisPlusUnknown
+                : mybatisPlus.containsKey("tableformat") ? "db-config の table-format を設定しています"
+                : (prefix + underline + schema).contains("${") ? "db-config の値に ${...} を書いています"
+                : null;
+        return new mybatissqlsearch.javasrc.LibraryMappers.TableNaming(unquote(prefix),
+                !underline.equalsIgnoreCase("false"), unquote(schema), reason);
     }
 
     /** mybatis-config.xml の configuration 要素から properties を読む。 */
@@ -83,24 +128,42 @@ final class ConfigProperties {
     }
 
     /** Spring の XML の設定ファイルで、SqlSessionFactoryBean の configurationProperties に書いた値を読む。 */
-    void readSpringXml(byte[] bytes) {
+    void readSpringXml(byte[] bytes, String location) {
         SpringXmlBeans.sessionFactoryProperties(bytes).forEach(spring::putIfAbsent);
+        // MyBatis-Plus の GlobalConfig.DbConfig の bean で、テーブル名の作り方を設定している
+        String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+        if (text.contains("com.baomidou") && MYBATIS_PLUS_XML_NAMING.matcher(text).find() && mybatisPlusUnknown == null) {
+            mybatisPlusUnknown = "Spring の XML でテーブル名の作り方を設定しています: " + location;
+        }
     }
 
     /**
      * Spring Boot の application*.properties と application*.yml から mybatis.configuration-properties.* を読み、
      * Spring で渡した値を mybatis-config.xml の値に重ねる。MyBatis は Spring から渡した値を、mybatis-config.xml の
-     * properties 要素の値より優先する。最後に 1 回だけ呼ぶ
+     * properties 要素の値より優先する。MyBatis-Plus のテーブル名の作り方の設定も読み、bootstrap*.yml からは
+     * 設定サーバーを使うかだけを見る。最後に 1 回だけ呼ぶ
      */
     void readSpringBoot() {
         for (Path file : propertyFiles) {
             String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-            if (!name.startsWith("application")) {
+            boolean bootstrap = name.startsWith("bootstrap");
+            if (!name.startsWith("application") && !bootstrap) {
                 continue;
             }
             Map<String, String> loaded;
             if (name.endsWith(".yml") || name.endsWith(".yaml")) {
+                yamlUnread.clear();
                 loaded = loadYaml(file);
+                // 1 つのファイルの中で値が違う（--- で区切ったプロファイルごとの値）か、読まない書き方（{ } など）で書いた
+                for (String key : yamlUnread) {
+                    String relaxed = relaxedKey(key);
+                    boolean mybatisPlusKey = relaxed.startsWith(MYBATIS_PLUS_GLOBAL_CONFIG)
+                            || MYBATIS_PLUS_GLOBAL_CONFIG.startsWith(relaxed + ".");
+                    if (mybatisPlusKey && mybatisPlusUnknown == null) {
+                        mybatisPlusUnknown = "テーブル名の作り方の設定（" + key + "）の値が 1 つに決まらないか、"
+                                + "読まない書き方です: " + root.relativize(file);
+                    }
+                }
             } else {
                 Properties p = load(file);
                 loaded = new LinkedHashMap<>();
@@ -108,7 +171,30 @@ final class ConfigProperties {
                     p.stringPropertyNames().forEach(k -> loaded.put(k, p.getProperty(k)));
                 }
             }
+            for (Map.Entry<String, String> e : loaded.entrySet()) {
+                String relaxed = relaxedKey(e.getKey());
+                if (CONFIG_SERVER.stream().anyMatch(relaxed::startsWith)
+                        || relaxed.equals("spring.config.import") && CONFIG_SERVER_IMPORT.matcher(e.getValue()).find()) {
+                    if (mybatisPlusUnknown == null) {
+                        mybatisPlusUnknown = "設定サーバー（Nacos など）から設定を読んでいるので、テーブル名の作り方の設定が"
+                                + "分かりません: " + root.relativize(file);
+                    }
+                }
+            }
+            if (bootstrap) {
+                // bootstrap.yml は設定サーバーを使うかを見るだけにする
+                continue;
+            }
             loaded.forEach((key, value) -> {
+                String relaxed = relaxedKey(key);
+                if (relaxed.startsWith(MYBATIS_PLUS_DB_CONFIG)) {
+                    String old = mybatisPlus.putIfAbsent(relaxed.substring(MYBATIS_PLUS_DB_CONFIG.length()),
+                            value.trim());
+                    if (old != null && !old.equals(value.trim()) && mybatisPlusUnknown == null) {
+                        mybatisPlusUnknown = "設定ファイルによって " + key + " の値が違います: "
+                                + root.relativize(file);
+                    }
+                }
                 Matcher m = SPRING_KEY.matcher(key);
                 if (m.matches()) {
                     String name2 = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
@@ -174,9 +260,15 @@ final class ConfigProperties {
                 keys.push(full);
             } else if (value.startsWith("|") || value.startsWith(">")) {
                 skipDeeperThan = indent;
+                yamlUnread.add(full);
             } else if (!value.startsWith("{") && !value.startsWith("[") && !value.startsWith("&")
                     && !value.startsWith("*")) {
-                out.putIfAbsent(full, unquote(value));
+                String old = out.putIfAbsent(full, unquote(value));
+                if (old != null && !old.equals(unquote(value))) {
+                    yamlUnread.add(full);
+                }
+            } else {
+                yamlUnread.add(full);
             }
         }
         return out;

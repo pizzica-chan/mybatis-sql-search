@@ -252,6 +252,50 @@ public final class SearchQuery {
                 .toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * SQL の分からない文（ライブラリが作る文など）が、それらのテーブルを使うとき、この検索に一致しうるか。
+     * テーブルの条件（table: や update:）と、テーブルを付けた列の条件（where:users.email）だけを見て、
+     * どれかの条件にどのテーブルも一致しなければ false。テーブルを決める条件が無い検索では true
+     */
+    public boolean mayUseTables(java.util.Collection<String> tables) {
+        List<String> names = tables.stream().map(SearchQuery::normalizeName).toList();
+        for (Filter f : filters) {
+            if (f.negate()) {
+                continue;
+            }
+            switch (f.kind()) {
+                case "table", "select", "insert", "update", "delete" -> {
+                    if (names.stream().noneMatch(t -> anyNameMatches(f, t))) {
+                        return false;
+                    }
+                }
+                case "col" -> {
+                    boolean may = false;
+                    for (String value : f.values()) {
+                        String v = normalizeName(value);
+                        int dot = v.lastIndexOf('.');
+                        if (dot < 0) {
+                            may = true;
+                            break;
+                        }
+                        Pattern p = globToPattern(v.substring(0, dot));
+                        if (names.stream().anyMatch(t -> nameMatches(p, t))) {
+                            may = true;
+                            break;
+                        }
+                    }
+                    if (!may) {
+                        return false;
+                    }
+                }
+                default -> {
+                    // source: や called: などは SQL の分からない文には決められないので見ない
+                }
+            }
+        }
+        return true;
+    }
+
     public boolean matches(SqlStatement s) {
         return options.types().contains(s.type()) && matchesIgnoringType(s);
     }

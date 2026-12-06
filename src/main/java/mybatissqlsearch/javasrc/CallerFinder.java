@@ -95,10 +95,25 @@ public final class CallerFinder {
      * MyBatis-Plus の BaseMapper のようにライブラリが作る文や、jar の中の mapper の文を呼んでいる所
      */
     private final Map<String, List<Caller>> unresolved = new LinkedHashMap<>();
-    /** ソースのどこかで default メソッドとして書いたメソッドの名前。mapper の default メソッドの呼び出しは、文が無くてよい */
+    /**
+     * ソースのどこかで default メソッドか、MyBatis の @Flush を付けたメソッドとして書いたメソッドの名前。
+     * mapper のこれらのメソッドの呼び出しは、文が無くてよい
+     */
     private final Set<String> defaultMethodNames = new HashSet<>();
+    /** ライブラリの型を継承した mapper（namespace） */
+    private final Set<String> libraryMappers = new HashSet<>();
+    /**
+     * ライブラリの型を継承した mapper の default メソッドから this::count のように呼ぶ、SQL の見つからない文。
+     * 同じ名前の default メソッドがあっても、ライブラリの文を呼ぶので除かない（MyBatis Dynamic SQL の countFrom(this::count, ...)）
+     */
+    private final Set<String> libraryRefs = new HashSet<>();
+    /** その this::count を書いた場所（ファイル:行） */
+    private final Set<String> libraryRefSites = new HashSet<>();
     private static final Pattern DEFAULT_METHOD = Pattern.compile(
             "\\bdefault\\s+[\\w<>\\[\\],.?\\s]+?\\s([A-Za-z_$][\\w$]*)\\s*\\(");
+    /** @Flush を付けたメソッド。MyBatis は文を探さずに、溜めたバッチの SQL を実行する */
+    private static final Pattern FLUSH_METHOD = Pattern.compile(
+            "@(?:org\\.apache\\.ibatis\\.annotations\\.)?Flush\\b[^;{]{0,300}?\\b([A-Za-z_$][\\w$]*)\\s*\\(");
     private static final Set<String> OBJECT_METHODS = Set.of(
             "toString", "equals", "hashCode", "getClass", "notify", "notifyAll", "wait");
     /** SqlSession に渡した文の id として読む形（namespace.id） */
@@ -179,6 +194,9 @@ public final class CallerFinder {
     private final Map<String, ClassInfo> classes = new HashMap<>();
     private final Map<String, Set<String>> classesBySimple = new HashMap<>();
     private final List<Pending> pending = new ArrayList<>();
+    /** ライブラリのサービスのクラス（ServiceImpl）が持つ mapper のフィールドとメソッドの名前 */
+    private static final Set<String> BASE_MAPPER_NAMES = Set.of("baseMapper", "getBaseMapper", "mapper", "getMapper");
+    private final List<Pending> libraryPending = new ArrayList<>();
     /** いま調べているファイル（Pending の呼び出し元を作るのに使う） */
     private Path currentFile;
     private String[] currentLines;
@@ -214,6 +232,7 @@ public final class CallerFinder {
      * 文が無くても mapper として扱う。その型の変数からの呼び出しは、SQL の見つからない呼び出しとして記録する
      */
     public void addLibraryMappers(Collection<String> names) {
+        libraryMappers.addAll(names);
         for (String ns : names) {
             idsByNamespace.computeIfAbsent(ns, k -> new LinkedHashSet<>());
             namespacesBySimple.computeIfAbsent(ns.substring(ns.lastIndexOf('.') + 1), k -> new LinkedHashSet<>())
@@ -408,6 +427,12 @@ public final class CallerFinder {
                     defaultMethodNames.add(dm.group(1));
                 }
             }
+            if (text.contains("Flush")) {
+                java.util.regex.Matcher fm = FLUSH_METHOD.matcher(text);
+                while (fm.find()) {
+                    defaultMethodNames.add(fm.group(1));
+                }
+            }
             // mapper の名前が出てこず、文の id や SqlSession のメソッドと同じ名前のメソッドも呼んでいないファイルは解析しない。
             // Mappers.user().findById(id) のように、mapper の名前を書かずに呼ぶファイルもある
             if (!mapperNames.matcher(text).find() && !callsStatementName(text)) {
@@ -420,6 +445,7 @@ public final class CallerFinder {
         }
         scanSubclasses(out, subclassCandidates);
         resolvePending(out);
+        resolveLibraryPending();
         resolveTypeVariableCalls(out);
         dropResolvedCalls(out);
         // あとで決めた呼び出しも、ファイルと行の順に並べる
@@ -444,7 +470,11 @@ public final class CallerFinder {
             String key = e.getKey();
             boolean mapperCall = key.indexOf('#') > 0;
             if (mapperCall && defaultMethodNames.contains(key.substring(key.indexOf('#') + 1))) {
-                return true;
+                if (!libraryRefs.contains(key)) {
+                    return true;
+                }
+                // 同じ名前の default メソッドの呼び出しは除き、default メソッドの中の this::count だけを残す
+                e.getValue().removeIf(c -> !libraryRefSites.contains(c.relativePath() + ":" + c.line()));
             }
             e.getValue().removeIf(c -> found.contains(c.relativePath() + ":" + c.line()));
             return e.getValue().isEmpty();
@@ -460,7 +490,16 @@ public final class CallerFinder {
      */
     private void noteUnresolved(CompilationUnit unit, Expression scope, String method, Node at) {
         if (scope instanceof ThisExpr || scope instanceof com.github.javaparser.ast.expr.SuperExpr
-                || OBJECT_METHODS.contains(method) || undeclaredName(scope, at) != null) {
+                || OBJECT_METHODS.contains(method)) {
+            return;
+        }
+        String inherited = inheritedMapperName(scope, at);
+        if (inherited != null) {
+            // 親クラスの baseMapper か getBaseMapper() からの呼び出しは、すべてのクラスを調べてから決める
+            if (BASE_MAPPER_NAMES.contains(inherited)) {
+                libraryPending.add(new Pending(callerAt(at), enclosingClasses(at), inherited, false, method, Set.of(),
+                        null, List.of(), ""));
+            }
             return;
         }
         String type = typeOf(scope, at);
@@ -1031,6 +1070,14 @@ public final class CallerFinder {
                             .map(n -> nestedByDotted.getOrDefault(n, n)).orElse(null);
                     targets = own != null && (idsByNamespace.containsKey(own) || superOf.containsKey(own)
                             || subsOf.containsKey(own)) ? callTargets(own, ref.getIdentifier()) : List.of();
+                    if (targets.isEmpty() && libraryMappers.contains(own)
+                            && !OBJECT_METHODS.contains(ref.getIdentifier())) {
+                        String key = own + "#" + ref.getIdentifier();
+                        Caller site = callerAt(ref);
+                        libraryRefs.add(key);
+                        libraryRefSites.add(site.relativePath() + ":" + site.line());
+                        addCaller(unresolved, key, site);
+                    }
                 } else {
                     targets = mapperTargets(unit.get(), ref.getScope(), ref.getIdentifier(), ref);
                     if (targets.isEmpty()) {
@@ -1209,6 +1256,57 @@ public final class CallerFinder {
         }
         String ns = info.mapperMethods().get(method);
         return ns != null ? ns : inheritedMethod(superOf(info), method, depth + 1);
+    }
+
+    /**
+     * 宣言の見えない名前（親クラスのフィールド）か、宣言の見えない引数の無いメソッド（getBaseMapper()）の名前。
+     * どちらでもなければ null
+     */
+    private String inheritedMapperName(Expression scope, Node at) {
+        if (scope instanceof EnclosedExpr e) {
+            return inheritedMapperName(e.getInner(), at);
+        }
+        if (scope instanceof MethodCallExpr m && m.getArguments().isEmpty()
+                && (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr)) {
+            String type = typeOf(scope, at);
+            return type == null || type.isEmpty() || type.equals(VAR_UNKNOWN) ? m.getNameAsString() : null;
+        }
+        return undeclaredName(scope, at);
+    }
+
+    /**
+     * MyBatis-Plus の ServiceImpl&lt;UserMapper, User&gt; の baseMapper.selectById(id) のように、親クラスの型引数に書いた
+     * ライブラリの mapper の、文の見つからないメソッドを呼ぶ所を記録する。子クラスがその名前のフィールドやメソッドを
+     * 持っていれば除く
+     */
+    private void resolveLibraryPending() {
+        for (Pending p : libraryPending) {
+            for (String type : p.classes()) {
+                if (inheritedField(type, p.member(), 0) != null || inheritedMethod(type, p.member(), 0) != null) {
+                    break;
+                }
+                String ns = superArgNamespace(type, 0);
+                if (ns != null) {
+                    if (libraryMappers.contains(ns) && callTargets(ns, p.method()).isEmpty()) {
+                        addCaller(unresolved, ns + "#" + p.method(), p.caller());
+                    }
+                    break;
+                }
+            }
+        }
+        libraryPending.clear();
+    }
+
+    /** 親クラスの型引数に書いた mapper が 1 つだけなら、その namespace。文があるかは見ない */
+    private String superArgNamespace(String type, int depth) {
+        ClassInfo info = classes.get(type);
+        if (info == null || depth > 10) {
+            return null;
+        }
+        if (info.superArgNamespaces().size() == 1) {
+            return info.superArgNamespaces().get(0);
+        }
+        return superArgNamespace(superOf(info), depth + 1);
     }
 
     /**
@@ -1762,7 +1860,24 @@ public final class CallerFinder {
         }
         String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
         String samePackage = pkg.isEmpty() ? type : pkg + "." + type;
-        return candidates.contains(samePackage) ? Set.of(samePackage) : candidates;
+        if (candidates.contains(samePackage)) {
+            return Set.of(samePackage);
+        }
+        // 同じパッケージか同じファイルに、同じ単純名のほかのクラス（MapStruct の UserMapper など）があれば、mapper ではない
+        List<com.github.javaparser.ast.body.TypeDeclaration> own = unit.findAll(
+                com.github.javaparser.ast.body.TypeDeclaration.class, t -> t.getNameAsString().equals(type));
+        for (com.github.javaparser.ast.body.TypeDeclaration<?> t : own) {
+            // 同じファイルに書いた入れ子の mapper インターフェース（Outer.InnerMapper）
+            String fqn = t.getFullyQualifiedName().orElse("");
+            String ns = nestedByDotted.getOrDefault(fqn, fqn);
+            if (candidates.contains(ns)) {
+                return Set.of(ns);
+            }
+        }
+        if (!own.isEmpty() || sources.hasTypeFile(pkg, type)) {
+            return Set.of();
+        }
+        return candidates;
     }
 
     /** いま調べているファイルの、呼び出しの場所 */

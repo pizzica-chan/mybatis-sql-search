@@ -1,5 +1,6 @@
 package p.m;
 
+import org.apache.ibatis.annotations.Flush;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Select;
 
@@ -11,4 +12,7 @@ public interface ItemMapper {
     int findGone(long id);
 
     default int touchAll() { return all().size(); }
+
+    @Flush
+    java.util.List<org.apache.ibatis.executor.BatchResult> flush();
 }

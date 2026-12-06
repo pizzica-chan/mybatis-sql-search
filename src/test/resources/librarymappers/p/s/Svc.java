@@ -23,6 +23,7 @@ public class Svc {
         itemMapper.findGone(1L);
         itemMapper.touchAll();
         itemMapper.all();
+        itemMapper.flush();
         session.selectList("com.legacy.LegacyMapper.find");
         session.selectList("p.m.ItemMapper.nope");
         session.selectList("p.m.ItemMapper.all");

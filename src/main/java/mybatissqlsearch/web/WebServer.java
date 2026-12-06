@@ -238,6 +238,8 @@ final class WebServer {
             m.put("unresolvedCalls", r.unresolvedCalls().stream().mapToInt(u -> u.callers().size()).sum());
             m.put("exampleClasses", r.exampleClasses());
             m.put("kotlinFiles", r.kotlinFiles());
+            m.put("libraries", r.libraries());
+            m.put("unreadableFiles", r.unreadableFiles());
             m.put("loadedAt", snap.loadedAt().format(TIME));
         }
         m.put("recentFolders", settings.recentFolders());
@@ -304,6 +306,7 @@ final class WebServer {
             m.put("error", "正規表現が正しくありません: " + e.getDescription());
             return m;
         }
+        m.put("gaps", gaps(snap.result(), query));
         Map<String, Integer> typeCounts = new LinkedHashMap<>();
         for (String t : List.of("SELECT", "INSERT", "UPDATE", "DELETE")) {
             typeCounts.put(t, 0);
@@ -511,6 +514,7 @@ final class WebServer {
             m.put("error", "正規表現が正しくありません: " + e.getDescription());
             return m;
         }
+        m.put("gaps", gaps(snap.result(), query));
         String table = SearchQuery.normalizeName(params.getOrDefault("table", "").trim());
         SqlAnalysis.Clause[] clauses = SqlAnalysis.Clause.values();
         Map<String, String> display = new LinkedHashMap<>();
@@ -646,6 +650,7 @@ final class WebServer {
             m.put("error", "正規表現が正しくありません: " + e.getDescription());
             return m;
         }
+        m.put("gaps", gaps(snap.result(), query));
         Map<String, String> display = new LinkedHashMap<>();
         Map<String, int[]> counts = new LinkedHashMap<>();
         int statements = 0;
@@ -1389,6 +1394,7 @@ final class WebServer {
             routes.add(rm);
         }
         m.put("tops", new ArrayList<>(tops.values()));
+        m.put("gaps", gaps(snap.result(), query));
         sendJson(ex, 200, m);
     }
 
@@ -1572,10 +1578,7 @@ final class WebServer {
     /**
      * 「A → B → 文」の形の経路。実装が複数あって、実際にその先のメソッドを呼ぶとは限らない呼び出しは
      * 「→（実装 2 個）」と書く。via（resultMap のネストした select でこの文を実行する文）があれば、
-     * 「A → B → via（resultMap） → 文」と書く
-     */
-    /**
-     * 経路を「A → B → 文」の形にする。note は、経路の最後のメソッドが文を呼ぶとは限らない理由で、最後の矢印に
+     * 「A → B → via（resultMap） → 文」と書く。note は、経路の最後のメソッドが文を呼ぶとは限らない理由で、最後の矢印に
      * 「→（namespace 不明）」のように添える
      */
     static String routeText(CallGraph g, List<Integer> path, String via, String statement, String note) {
@@ -1636,7 +1639,6 @@ final class WebServer {
         }
     }
 
-    /** 開くファイルと行。relativePath は読み込んだフォルダからのパス */
     /** 1 つの名前から返す文の候補の上限 */
     private static final int MAX_DEFINITION_STATEMENTS = 50;
 
@@ -1726,6 +1728,7 @@ final class WebServer {
         sendJson(ex, 200, Map.of("name", name, "definitions", out));
     }
 
+    /** 開くファイルと行。relativePath は読み込んだフォルダからのパス */
     private record SourceTarget(Path file, String relativePath, int line) {
     }
 
@@ -2000,6 +2003,35 @@ final class WebServer {
     }
 
     // ---- 検索条件 ----
+
+    /**
+     * この検索の結果に入っていないかもしれないもの。ライブラリが作る文（libraries）と、SQL の見つからない mapper の
+     * 呼び出しの数（unresolvedCalls）。MyBatis-Plus のようにテーブルを推定できるものは検索のテーブルの条件と
+     * 一致するときだけ数える。推定できないものはいつも数える
+     */
+    static Map<String, Object> gaps(LoadResult r, SearchQuery query) {
+        Map<String, mybatissqlsearch.model.LibraryType> typeOf = new HashMap<>();
+        java.util.Set<String> libraries = new java.util.TreeSet<>();
+        for (mybatissqlsearch.model.LibraryType t : r.libraryTypes()) {
+            typeOf.put(t.type(), t);
+            if (t.tables() == null || query.mayUseTables(t.tables())) {
+                libraries.add(t.library());
+            }
+        }
+        int calls = 0;
+        for (mybatissqlsearch.model.UnresolvedCall u : r.unresolvedCalls()) {
+            // ライブラリが作る文（selectById など）の呼び出しだけ、テーブルが分かる。mapper に書いたメソッドは分からない
+            mybatissqlsearch.model.LibraryType t = u.stringId() ? null : typeOf.get(u.namespace());
+            List<String> tables = t != null && t.generatedMethods().contains(u.method()) ? t.tables() : null;
+            if (tables == null || query.mayUseTables(tables)) {
+                calls += u.callers().size();
+            }
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("libraries", new ArrayList<>(libraries));
+        m.put("unresolvedCalls", calls);
+        return m;
+    }
 
     static SearchQuery query(Map<String, String> params) {
         return SearchQuery.compile(params.getOrDefault("q", ""), options(params));
