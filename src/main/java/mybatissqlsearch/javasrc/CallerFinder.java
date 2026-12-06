@@ -407,6 +407,11 @@ public final class CallerFinder {
         findSubInterfaces(javaFiles);
         findMapperBases(javaFiles);
         findIdWrappers(javaFiles);
+        Map<String, Set<Integer>> classTyped = new HashMap<>();
+        for (Path file : javaFiles) {
+            Declarations.collectClassTypedMethods(sources.textOnce(file), classTyped);
+        }
+        declarations.classTypedMethods(classTyped);
         int count = 0;
         // mapper の名前が出てこないが、親クラスのフィールドの mapper を使うかもしれないファイル
         List<Path> subclassCandidates = new ArrayList<>();
@@ -708,7 +713,7 @@ public final class CallerFinder {
     private boolean foreignReceiver(CompilationUnit unit, MethodCallExpr call) {
         Expression scope = call.getScope().orElse(null);
         String name = scope instanceof NameExpr n ? n.getNameAsString()
-                : scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr ? f.getNameAsString() : null;
+                : ownField(scope);
         if (name == null) {
             return false;
         }
@@ -729,7 +734,7 @@ public final class CallerFinder {
     private boolean sessionReceiver(MethodCallExpr call) {
         Expression scope = call.getScope().orElse(null);
         String name = scope instanceof NameExpr n ? n.getNameAsString()
-                : scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr ? f.getNameAsString() : null;
+                : ownField(scope);
         if (name == null) {
             return false;
         }
@@ -784,8 +789,8 @@ public final class CallerFinder {
         if (e instanceof NameExpr n) {
             return n.getNameAsString();
         }
-        if (e instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr) {
-            return f.getNameAsString();
+        if (ownField(e) != null) {
+            return ownField(e);
         }
         if (e instanceof MethodCallExpr m && m.getArguments().isEmpty()
                 && (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr)) {
@@ -836,7 +841,7 @@ public final class CallerFinder {
             return own == null ? null : new Cls(unit, own);
         }
         String name = scope instanceof NameExpr n ? n.getNameAsString()
-                : scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr ? f.getNameAsString() : null;
+                : ownField(scope);
         if (name == null || name.isEmpty()) {
             return null;
         }
@@ -1488,7 +1493,7 @@ public final class CallerFinder {
         }
         Imports imports = Imports.of(unit);
         if (scope instanceof MethodCallExpr m && m.getArguments().isEmpty()) {
-            if (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr) {
+            if (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr || isSuper(m.getScope().get())) {
                 return new Pending(callerAt(at), enclosingClasses(at), m.getNameAsString(), true, method, Set.of(),
                         null, imports);
             }
@@ -1496,7 +1501,7 @@ public final class CallerFinder {
             return owner == null || owner.isEmpty() ? null : new Pending(callerAt(at), List.of(), m.getNameAsString(),
                     true, method, Set.of(), owner, imports);
         }
-        if (scope instanceof FieldAccessExpr f && !(f.getScope() instanceof ThisExpr)) {
+        if (scope instanceof FieldAccessExpr f && !(f.getScope() instanceof ThisExpr) && ownField(f) == null) {
             String owner = ownerType(f.getScope(), at);
             return owner == null || owner.isEmpty() ? null : new Pending(callerAt(at), List.of(), f.getNameAsString(),
                     false, method, Set.of(), owner, imports);
@@ -1546,9 +1551,9 @@ public final class CallerFinder {
             // 親クラスで宣言したフィールドは見えないので、userMapper のような名前から型を推定する
             return guessFromName(n.getNameAsString());
         }
-        if (scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr) {
-            String declared = declarations.declaredType(at, f.getNameAsString(), true);
-            return declared != null && !declared.equals(VAR_UNKNOWN) ? declared : guessFromName(f.getNameAsString());
+        if (ownField(scope) != null) {
+            String declared = declarations.declaredType(at, ownField(scope), true);
+            return declared != null && !declared.equals(VAR_UNKNOWN) ? declared : guessFromName(ownField(scope));
         }
         if (scope instanceof ConditionalExpr c) {
             // (admin ? adminMapper : userMapper).find() は、型の分かる方の型にする
@@ -1558,7 +1563,7 @@ public final class CallerFinder {
         if (scope instanceof com.github.javaparser.ast.expr.ArrayAccessExpr a) {
             return declarations.arrayElementTypeName(a);
         }
-        String value = Declarations.typeOfValue(scope);
+        String value = declarations.valueType(scope);
         // getMapper(UserMapper.class) は、同じクラスに <T> T getMapper(Class<T>) を書いていても引数の型にする
         if (value == null && scope instanceof MethodCallExpr m
                 && (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr)) {
@@ -1741,8 +1746,9 @@ public final class CallerFinder {
         if (scope instanceof NameExpr n) {
             return declarations.declaredType(at, n.getNameAsString(), false) == null ? n.getNameAsString() : null;
         }
-        if (scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr t && t.getTypeName().isEmpty()) {
-            return declarations.declaredType(at, f.getNameAsString(), true) == null ? f.getNameAsString() : null;
+        if (ownField(scope) != null && !(((FieldAccessExpr) scope).getScope() instanceof ThisExpr t
+                && t.getTypeName().isPresent())) {
+            return declarations.declaredType(at, ownField(scope), true) == null ? ownField(scope) : null;
         }
         if (scope instanceof TypeExpr t && t.getType() instanceof ClassOrInterfaceType c && c.getScope().isEmpty()) {
             String name = c.getNameAsString();
@@ -1750,6 +1756,18 @@ public final class CallerFinder {
                     ? name : null;
         }
         return null;
+    }
+
+    /** this か super のフィールド（this.userMapper、Outer.this.userMapper、super.userMapper）の名前。そうでなければ null */
+    private static String ownField(Expression e) {
+        if (e instanceof FieldAccessExpr f && (f.getScope() instanceof ThisExpr || isSuper(f.getScope()))) {
+            return f.getNameAsString();
+        }
+        return null;
+    }
+
+    private static boolean isSuper(Expression e) {
+        return e instanceof com.github.javaparser.ast.expr.SuperExpr s && s.getTypeName().isEmpty();
     }
 
     /** 呼び出しを書いたクラスと、その外側のクラス（パッケージ付きの名前）。内側から順に */

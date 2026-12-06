@@ -299,6 +299,8 @@ public final class CallGraph {
     private final Map<Integer, List<CallSite>> callersCache = new ConcurrentHashMap<>();
     private final List<BeanFactory> beanFactories = new ArrayList<>();
     private final List<XmlBean> xmlBeans = new ArrayList<>();
+    /** 引数に渡したクラスの型を返すメソッドの名前と、その引数の位置（{@link Declarations#collectClassTypedMethods}） */
+    private final Map<String, Set<Integer>> classTyped = new HashMap<>();
     private final List<RawEvent> rawEvents = new ArrayList<>();
     private final List<Listener> listeners = new ArrayList<>();
     private final Map<String, Set<String>> concreteCache = new ConcurrentHashMap<>();
@@ -327,10 +329,12 @@ public final class CallGraph {
         // 呼び出し先の型の名前が、読み込んだフォルダのクラスの名前でなければ、その呼び出しは残さない（String や List など）
         Set<String> projectNames = new HashSet<>();
         for (Path file : files) {
-            Matcher m = TYPE_DECL.matcher(sources.textOnce(file));
+            String text = sources.textOnce(file);
+            Matcher m = TYPE_DECL.matcher(text);
             while (m.find()) {
                 projectNames.add(m.group(1));
             }
+            Declarations.collectClassTypedMethods(text, g.classTyped);
         }
         List<RawCall> raw = new ArrayList<>();
         int count = 0;
@@ -470,6 +474,7 @@ public final class CallGraph {
             addHiddenBodies(t, info, fqn, simple, file, relative, ids);
         }
         Declarations declarations = new Declarations(true);
+        declarations.classTypedMethods(classTyped);
         for (MethodCallExpr call : unit.findAll(MethodCallExpr.class)) {
             Recv receiver = receiverOrNull(call.getScope().orElse(null), call, declarations);
             addCall(raw, ids, ctx, projectNames, call, receiver, call.getNameAsString(), call.getArguments().size());
@@ -1073,7 +1078,7 @@ public final class CallGraph {
             String type = Declarations.typeName(t.getType());
             return type.isEmpty() ? null : new Recv(Receiver.TYPE, type, null);
         }
-        String value = Declarations.typeOfValue(scope);
+        String value = declarations.valueType(scope);
         if (value == null && scope instanceof MethodCallExpr mc) {
             // List<UserService> services の services.get(0)
             String element = declarations.elementTypeName(mc);

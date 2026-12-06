@@ -30,11 +30,14 @@ import com.github.javaparser.ast.type.UnknownType;
 import com.github.javaparser.ast.type.WildcardType;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 変数・引数・フィールドの宣言から、名前の型を推定する。型を厳密には解決せず、宣言に書いた型の名前を返す。
@@ -65,6 +68,85 @@ final class Declarations {
 
     Declarations(boolean preferCreatedType) {
         this.preferCreatedType = preferCreatedType;
+    }
+
+    /**
+     * 引数に渡したクラスの型を返すメソッド（&lt;T&gt; T mapper(Class&lt;T&gt; type)）の名前と、その引数の位置。
+     * プロジェクトのソースから {@link #collectClassTypedMethods} で集めたもの
+     */
+    private Map<String, Set<Integer>> classTyped = Map.of();
+
+    void classTypedMethods(Map<String, Set<Integer>> methods) {
+        classTyped = methods;
+    }
+
+    /** 型変数の宣言、戻り値の型、メソッドの名前、引数の並び（&lt;T&gt; T mapper(Class&lt;T&gt; type)） */
+    private static final Pattern CLASS_TYPED = Pattern.compile(
+            "<([^<>]*(?:<[^<>]*>[^<>]*)*)>\\s*([A-Za-z_$][\\w$]*)\\s+([A-Za-z_$][\\w$]*)\\s*\\(([^)]*)\\)");
+
+    /**
+     * ソースの中の、引数に渡したクラスの型を返すメソッド（&lt;T&gt; T mapper(Class&lt;T&gt; type) のように、戻り値の型が
+     * メソッドの型変数で、その型変数の Class を受け取るもの）を、名前と引数の位置にして out に足す。
+     * SpringUtils.getBean(UserMapper.class) のようなヘルパーの戻り値の型を、引数のクラスにするのに使う
+     */
+    static void collectClassTypedMethods(String text, Map<String, Set<Integer>> out) {
+        if (!text.contains("Class<")) {
+            return;
+        }
+        Matcher m = CLASS_TYPED.matcher(text);
+        while (m.find()) {
+            String ret = m.group(2);
+            if (!typeParameterNames(m.group(1)).contains(ret)) {
+                continue;
+            }
+            Pattern classOf = Pattern.compile("(?s).*\\bClass\\s*<\\s*(?:\\?\\s+extends\\s+)?" + Pattern.quote(ret)
+                    + "\\s*>.*");
+            List<String> params = splitTopLevel(m.group(4));
+            for (int i = 0; i < params.size(); i++) {
+                if (classOf.matcher(params.get(i)).matches()) {
+                    out.computeIfAbsent(m.group(3), k -> new HashSet<>()).add(i);
+                }
+            }
+        }
+    }
+
+    /** 型変数の宣言（T, M extends BaseMapper&lt;T&gt;）の名前 */
+    private static Set<String> typeParameterNames(String declared) {
+        Set<String> names = new HashSet<>();
+        for (String p : splitTopLevel(declared)) {
+            Matcher n = Pattern.compile("^(?:@[\\w.]+\\s+)*([A-Za-z_$][\\w$]*)").matcher(p.strip());
+            if (n.find()) {
+                names.add(n.group(1));
+            }
+        }
+        return names;
+    }
+
+    /** 山括弧の外のコンマで分ける */
+    private static List<String> splitTopLevel(String text) {
+        List<String> out = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '<') {
+                depth++;
+            } else if (c == '>') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                out.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        if (!text.isBlank()) {
+            out.add(text.substring(start));
+        }
+        return out;
+    }
+
+    /** 値の式から分かる型（{@link #typeOfValue}）。プロジェクトで書いた、引数に渡したクラスの型を返すメソッドも見る */
+    String valueType(Expression e) {
+        return typeOfValue(e, classTyped);
     }
 
     void clear() {
@@ -171,7 +253,7 @@ final class Declarations {
         for (VariableDeclarator v : body.findAll(VariableDeclarator.class)) {
             if (v.getParentNode().orElse(null) instanceof VariableDeclarationExpr) {
                 String name = v.getNameAsString();
-                m.putIfAbsent(name, variableType(v, preferCreatedType && !assigned(body, name)));
+                m.putIfAbsent(name, variableType(v, preferCreatedType && !assigned(body, name), classTyped));
             }
         }
         // パターンの変数（o instanceof UserMapper m、case UserMapper m ->）
@@ -434,7 +516,7 @@ final class Declarations {
             for (VariableDeclarator v : f.getVariables()) {
                 // 初期値の new のクラスを使うのは、final か、private でクラスの中で代入しないフィールドだけ
                 boolean fixed = f.isFinal() || f.isPrivate() && !assigned(type, v.getNameAsString());
-                m.putIfAbsent(v.getNameAsString(), variableType(v, preferCreatedType && fixed));
+                m.putIfAbsent(v.getNameAsString(), variableType(v, preferCreatedType && fixed, Map.of()));
             }
         }
         if (type instanceof RecordDeclaration r) {
@@ -445,9 +527,10 @@ final class Declarations {
         return m;
     }
 
-    private static String variableType(VariableDeclarator v, boolean preferCreatedType) {
+    private static String variableType(VariableDeclarator v, boolean preferCreatedType,
+                                       Map<String, Set<Integer>> classTyped) {
         if (v.getType().isVarType()) {
-            String t = v.getInitializer().map(Declarations::typeOfValue).orElse(null);
+            String t = v.getInitializer().map(e -> typeOfValue(e, classTyped)).orElse(null);
             return t == null ? VAR_UNKNOWN : t;
         }
         if (preferCreatedType && v.getInitializer().orElse(null) instanceof ObjectCreationExpr o
@@ -465,10 +548,22 @@ final class Declarations {
      * new UserService()。分からなければ null。
      */
     static String typeOfValue(Expression e) {
+        return typeOfValue(e, Map.of());
+    }
+
+    /** @param classTyped 引数に渡したクラスの型を返すメソッドの名前と、その引数の位置 */
+    static String typeOfValue(Expression e, Map<String, Set<Integer>> classTyped) {
         if (e instanceof MethodCallExpr m
                 && (m.getNameAsString().equals("getMapper") || m.getNameAsString().equals("getBean"))) {
             for (int i = m.getArguments().size() - 1; i >= 0; i--) {
                 if (m.getArgument(i) instanceof ClassExpr c) {
+                    return typeName(c.getType());
+                }
+            }
+        }
+        if (e instanceof MethodCallExpr m && classTyped.containsKey(m.getNameAsString())) {
+            for (int i : classTyped.get(m.getNameAsString())) {
+                if (i < m.getArguments().size() && m.getArgument(i) instanceof ClassExpr c) {
                     return typeName(c.getType());
                 }
             }
@@ -480,7 +575,7 @@ final class Declarations {
             return typeName(o.getType());
         }
         if (e instanceof EnclosedExpr en) {
-            return typeOfValue(en.getInner());
+            return typeOfValue(en.getInner(), classTyped);
         }
         return null;
     }
