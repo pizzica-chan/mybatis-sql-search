@@ -42,6 +42,7 @@ import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
 import mybatissqlsearch.model.SqlStatement;
 import mybatissqlsearch.model.SqlVariable;
+import mybatissqlsearch.search.Gaps;
 import mybatissqlsearch.search.SearchQuery;
 
 /**
@@ -2010,26 +2011,10 @@ final class WebServer {
      * 一致するときだけ数える。推定できないものはいつも数える
      */
     static Map<String, Object> gaps(LoadResult r, SearchQuery query) {
-        Map<String, mybatissqlsearch.model.LibraryType> typeOf = new HashMap<>();
-        java.util.Set<String> libraries = new java.util.TreeSet<>();
-        for (mybatissqlsearch.model.LibraryType t : r.libraryTypes()) {
-            typeOf.put(t.type(), t);
-            if (t.tables() == null || query.mayUseTables(t.tables())) {
-                libraries.add(t.library());
-            }
-        }
-        int calls = 0;
-        for (mybatissqlsearch.model.UnresolvedCall u : r.unresolvedCalls()) {
-            // ライブラリが作る文（selectById など）の呼び出しだけ、テーブルが分かる。mapper に書いたメソッドは分からない
-            mybatissqlsearch.model.LibraryType t = u.stringId() ? null : typeOf.get(u.namespace());
-            List<String> tables = t != null && t.generatedMethods().contains(u.method()) ? t.tables() : null;
-            if (tables == null || query.mayUseTables(tables)) {
-                calls += u.callers().size();
-            }
-        }
+        Gaps g = Gaps.of(r, query);
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("libraries", new ArrayList<>(libraries));
-        m.put("unresolvedCalls", calls);
+        m.put("libraries", g.libraries());
+        m.put("unresolvedCalls", g.unresolvedCalls());
         return m;
     }
 

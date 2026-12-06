@@ -11,7 +11,7 @@ class WrapperSqlTest {
 
     private static String tables(String sql) {
         Set<String> out = new TreeSet<>();
-        boolean known = LibraryMappers.sqlTables(sql, out);
+        boolean known = WrapperSql.sqlTables(sql, out);
         return out + (known ? "" : " 不明");
     }
 
