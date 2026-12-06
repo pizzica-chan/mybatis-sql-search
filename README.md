@@ -502,3 +502,5 @@ Maven と JDK 17 以降が必要です。`build.bat` は `start.bat` と同じ�
 | `src/dist` | 配布する `start.bat`、`cli.bat`、`stop.bat` |
 
 SQL の構文解析には [JSqlParser](https://github.com/JSQLParser/JSqlParser)、Java のソースの解析には [JavaParser](https://javaparser.org/) を使います。
+
+改修するときのルールは [CONTRIBUTING.md](CONTRIBUTING.md) にあります。
