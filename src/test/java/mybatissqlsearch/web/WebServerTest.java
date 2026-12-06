@@ -60,6 +60,16 @@ class WebServerTest {
     }
 
     @Test
+    void pageEmbedsTheFilterKindsOfSearchQuery() throws Exception {
+        // 画面は、検索欄の語が絞り込みの条件かどうかを、埋め込んだ一覧で見分ける
+        String html = get("/", null).body();
+        assertTrue(html.contains("<script type=\"application/json\" id=\"search-syntax\">"
+                + Json.write(mybatissqlsearch.search.SearchQuery.syntax()) + "</script>"), html);
+        assertTrue(html.contains("\"cond\":[\"JOIN\",\"WHERE\",\"HAVING\"]"), html);
+        assertTrue(html.contains("\"otherKinds\":[\"source\",\"db\",\"parse\",\"called\",\"file\"]"), html);
+    }
+
+    @Test
     void pingTellsProcessIdForStop() throws Exception {
         // stop.bat は、この pid のプロセスが終わるまで待つ
         assertTrue(get("/api/ping", null).body().contains("\"pid\":" + ProcessHandle.current().pid()),
@@ -349,12 +359,12 @@ class WebServerTest {
 
     @Test
     void csvValuesThatExcelTreatsAsFormulasAreEscaped() {
-        assertEquals("'=1+1", WebServer.csvSafe("=1+1"));
-        assertEquals("'-- comment", WebServer.csvSafe("-- comment"));
-        assertEquals("'@SUM(A1)", WebServer.csvSafe("@SUM(A1)"));
-        assertEquals("SELECT 1", WebServer.csvSafe("SELECT 1"));
+        assertEquals("'=1+1", Csv.safe("=1+1"));
+        assertEquals("'-- comment", Csv.safe("-- comment"));
+        assertEquals("'@SUM(A1)", Csv.safe("@SUM(A1)"));
+        assertEquals("SELECT 1", Csv.safe("SELECT 1"));
         StringBuilder sb = new StringBuilder();
-        WebServer.csvRow(sb, List.of("+x", "a\"b"));
+        Csv.row(sb, List.of("+x", "a\"b"));
         assertEquals("\"'+x\",\"a\"\"b\"\r\n", sb.toString());
     }
 

@@ -2,6 +2,9 @@
 
 // サーバーが HTML に埋め込んだ合言葉。API を呼ぶときに X-Token ヘッダーで送る
 const TOKEN = document.querySelector('meta[name="app-token"]').content;
+// 絞り込みの条件の名前（table:、where: など）。サーバーの SearchQuery が決めて、HTML に埋め込む。
+// clauseKinds は句を指定する列の条件の名前から、その句（サーバーの名前）へ
+const SYNTAX = JSON.parse(document.getElementById('search-syntax').textContent);
 const TYPES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
 const $ = (id) => document.getElementById(id);
 
@@ -34,12 +37,16 @@ const ui = {
 };
 const OPS = [['c', 'C', 'insert'], ['r', 'R', 'select'], ['u', 'U', 'update'], ['d', 'D', 'delete']];
 const LIST_VIEWS = ['statements', 'tables', 'columns', 'impact'];
-// 列を書いた句: [サーバーの名前, 表示する名前, 絞り込みの条件の名前]
+// 句（サーバーの名前）から、その句の絞り込みの条件の名前（WHERE → where）。句が 1 つの条件のうち、最初の名前を使う
+const CLAUSE_KIND = {};
+for (const [kind, clauses] of Object.entries(SYNTAX.clauseKinds)) {
+  if (clauses.length === 1 && !(clauses[0] in CLAUSE_KIND)) CLAUSE_KIND[clauses[0]] = kind;
+}
+// 列を書いた句: [サーバーの名前, 表示する名前, 絞り込みの条件の名前（無ければ null）]
 const CLAUSES = [
-  ['SELECT', 'SELECT', 'selcol'], ['JOIN', 'JOIN', 'join'], ['WHERE', 'WHERE', 'where'],
-  ['GROUP', 'GROUP BY', 'group'], ['HAVING', 'HAVING', 'having'], ['ORDER', 'ORDER BY', 'order'],
-  ['SET', 'SET', 'set'], ['VALUE', '値', 'value'], ['OTHER', 'その他', null],
-];
+  ['SELECT', 'SELECT'], ['JOIN', 'JOIN'], ['WHERE', 'WHERE'], ['GROUP', 'GROUP BY'], ['HAVING', 'HAVING'],
+  ['ORDER', 'ORDER BY'], ['SET', 'SET'], ['VALUE', '値'], ['OTHER', 'その他'],
+].map(([k, label]) => [k, label, CLAUSE_KIND[k] || null]);
 const CLAUSE_LABEL = Object.fromEntries(CLAUSES.map(([k, label]) => [k, label]));
 // 詳細の「参照する列」に出す句の名前。表の見出しより幅に余裕があるので、「値」を言い換える
 const COLUMN_CLAUSE_NAMES = { VALUE: 'SET の右辺・VALUES' };
@@ -979,10 +986,10 @@ function splitTerms(q) {
   return terms;
 }
 
-const TABLE_OPS = ['table', 'select', 'insert', 'update', 'delete'];
-const CLAUSE_KEYS = ['where', 'join', 'having', 'selcol', 'group', 'order', 'set', 'value'];
-const CLAUSE_ALIASES = { groupby: 'group', orderby: 'order' };
-const CLAUSE_NAMES = { where: 'WHERE', join: 'JOIN', having: 'HAVING', selcol: 'SELECT', group: 'GROUP BY', order: 'ORDER BY', set: 'SET', value: 'SET の右辺・VALUES' };
+// 「条件を組み立てる」の句の並び。値はその句の絞り込みの条件の名前（where など）
+const CLAUSE_KEYS = ['WHERE', 'JOIN', 'HAVING', 'SELECT', 'GROUP', 'ORDER', 'SET', 'VALUE'].map((k) => CLAUSE_KIND[k]);
+const CLAUSE_NAMES = Object.fromEntries(CLAUSES.filter(([, , kind]) => kind)
+  .map(([k, label, kind]) => [kind, COLUMN_CLAUSE_NAMES[k] || label]));
 const OP_PHRASES = { table: 'を使う', select: 'を読む', insert: 'に行を作る', update: 'を更新する', delete: 'から行を削除する' };
 
 /**
@@ -997,20 +1004,39 @@ function parseCondition(term) {
   const kind = t.slice(0, colon).toLowerCase();
   const value = t.slice(colon + 1).replace(/^"(.*)"$/, '$1');
   if (!value) return null;
-  if (TABLE_OPS.includes(kind)) return { target: 'table', table: value, col: '', clauses: [], op: kind, negate };
+  if (SYNTAX.tableKinds.includes(kind)) return { target: 'table', table: value, col: '', clauses: [], op: kind, negate };
   let clauses;
-  if (kind === 'col' || kind === 'column') clauses = [];
-  else if (kind === 'cond') clauses = ['where', 'join', 'having'];
-  else if (kind.startsWith('col@') || kind.startsWith('column@')) {
-    // col@cond,order のように cond も並べられる
-    clauses = [...new Set(kind.slice(kind.indexOf('@') + 1).split(',').map((k) => k.trim())
-      .flatMap((k) => (k === 'cond' ? ['where', 'join', 'having'] : [CLAUSE_ALIASES[k] || k])))];
-    if (!clauses.every((k) => CLAUSE_KEYS.includes(k))) return null;
-  } else if (CLAUSE_KEYS.includes(CLAUSE_ALIASES[kind] || kind)) clauses = [CLAUSE_ALIASES[kind] || kind];
-  else return null;
+  const at = kind.indexOf('@');
+  if (at >= 0) {
+    // col@cond,order のように、句を指定する条件の名前を並べられる
+    if (!SYNTAX.columnKinds.includes(kind.slice(0, at))) return null;
+    const parts = kind.slice(at + 1).split(',').map((k) => kindClauses(k.trim()));
+    if (parts.some((p) => !p)) return null;
+    clauses = [...new Set(parts.flat())];
+  } else if (SYNTAX.columnKinds.includes(kind)) {
+    clauses = [];
+  } else {
+    clauses = kindClauses(kind);
+    if (!clauses) return null;
+  }
   const names = splitTableColumn(value);
   if (!names) return null;
   return { target: 'col', ...names, clauses, op: 'table', negate };
+}
+
+/** 句を指定する列の条件の名前（cond、groupby など）が表す句を、「条件を組み立てる」の句の名前で返す。条件の名前でなければ null */
+function kindClauses(kind) {
+  const clauses = Object.prototype.hasOwnProperty.call(SYNTAX.clauseKinds, kind) ? SYNTAX.clauseKinds[kind] : null;
+  return clauses && clauses.map((k) => CLAUSE_KIND[k]);
+}
+
+/** 句の組み合わせを 1 つの名前で書ける条件（where、cond など）の名前。無ければ null */
+function clausesKind(ks) {
+  for (const kind of Object.keys(SYNTAX.clauseKinds)) {
+    const cs = kindClauses(kind);
+    if (cs.length === ks.length && ks.every((k) => cs.includes(k))) return kind;
+  }
+  return null;
 }
 
 /**
@@ -1053,10 +1079,8 @@ function conditionToken(c) {
     value = joinTableColumn(table, c.col);
     if (!value) return null;
     const ks = CLAUSE_KEYS.filter((k) => c.clauses.includes(k));
-    if (ks.length === 0) kind = 'col';
-    else if (ks.length === 1) kind = ks[0];
-    else if (ks.length === 3 && ['where', 'join', 'having'].every((k) => ks.includes(k))) kind = 'cond';
-    else kind = 'col@' + ks.join(',');
+    const col = SYNTAX.columnKinds[0];
+    kind = ks.length === 0 ? col : clausesKind(ks) || `${col}@${ks.join(',')}`;
   }
   return `${c.negate ? '-' : ''}${kind}:${/\s/.test(value) ? `"${value}"` : value}`;
 }
@@ -1327,7 +1351,7 @@ function isFilterTerm(term) {
   if (colon <= 0 || colon === t.length - 1) return false;
   const kind = t.slice(0, colon).toLowerCase();
   const at = kind.indexOf('@');
-  return at >= 0 ? ['col', 'column'].includes(kind.slice(0, at)) : FILTER_KINDS.has(kind);
+  return at >= 0 ? SYNTAX.columnKinds.includes(kind.slice(0, at)) : FILTER_KINDS.has(kind);
 }
 
 function renderResults(r) {
@@ -1382,8 +1406,8 @@ function renderResults(r) {
   }
 }
 
-const FILTER_KINDS = new Set(['table', 'select', 'insert', 'update', 'delete', 'col', 'column', 'source', 'db', 'parse', 'called', 'file',
-  'where', 'join', 'cond', 'group', 'groupby', 'having', 'order', 'orderby', 'set', 'value', 'selcol']);
+const FILTER_KINDS = new Set([...SYNTAX.tableKinds, ...SYNTAX.columnKinds, ...SYNTAX.otherKinds,
+  ...Object.keys(SYNTAX.clauseKinds)]);
 
 /**
  * 検索欄の入力のうち、含むことを求める検索語（- で始まる語と、絞り込みの条件を除く）。

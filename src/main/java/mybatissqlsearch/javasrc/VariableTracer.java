@@ -1,7 +1,6 @@
 package mybatissqlsearch.javasrc;
 
 import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Modifier;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.BodyDeclaration;
@@ -1578,18 +1577,7 @@ public final class VariableTracer {
         if (unit == null) {
             return Optional.empty();
         }
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic()) {
-                continue;
-            }
-            String typeName;
-            if (imp.isAsterisk()) {
-                typeName = imp.getNameAsString();
-            } else if (imp.getName().getIdentifier().equals(name) && imp.getName().getQualifier().isPresent()) {
-                typeName = imp.getName().getQualifier().get().asString();
-            } else {
-                continue;
-            }
+        for (String typeName : Imports.of(unit).staticTypes(name)) {
             Optional<JavaSources.TypeLocation> t = types.resolveType(typeName, new ExprEvaluator.Ctx(unit, null, null));
             if (t.isPresent()) {
                 Optional<Val> v = fieldOf(name, t.get(), 0);

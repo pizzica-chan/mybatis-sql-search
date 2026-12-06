@@ -5,7 +5,6 @@ import com.github.javaparser.ast.expr.ClassExpr;
 import com.github.javaparser.ast.expr.CastExpr;
 import com.github.javaparser.ast.body.AnnotationMemberDeclaration;
 import com.github.javaparser.ast.body.AnnotationDeclaration;
-import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.CallableDeclaration;
@@ -176,9 +175,8 @@ public final class CallGraph {
                                String qualifier) {
     }
 
-    /** import とパッケージ。型の名前を解決するのに使う。statics は import static の名前（w.s.Core.util、w.s.Core.* は w.s.Core.*） */
-    private record FileContext(String pkg, List<String> singles, List<String> stars, Map<String, String> local,
-                               List<String> statics) {
+    /** import とパッケージと、ファイルの中で宣言した型（単純名からパッケージ付きの名前）。型の名前を解決するのに使う */
+    private record FileContext(Imports imports, Map<String, String> local) {
     }
 
     /** @GetMapping などのアノテーションの中身。パスの先頭は、クラスの @RequestMapping で決まる */
@@ -363,17 +361,8 @@ public final class CallGraph {
 
     private void read(JavaSources sources, Path file, CompilationUnit unit, Set<String> projectNames,
                       List<RawCall> raw) {
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
-        List<String> singles = new ArrayList<>();
-        List<String> stars = new ArrayList<>();
-        List<String> statics = new ArrayList<>();
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic()) {
-                (imp.isAsterisk() ? stars : singles).add(imp.getNameAsString());
-            } else {
-                statics.add(imp.getNameAsString() + (imp.isAsterisk() ? ".*" : ""));
-            }
-        }
+        Imports imports = Imports.of(unit);
+        String pkg = imports.pkg();
         Map<String, String> local = new HashMap<>();
         List<TypeDeclaration<?>> declared = new ArrayList<>();
         for (TypeDeclaration<?> t : unit.findAll(TypeDeclaration.class)) {
@@ -383,8 +372,7 @@ public final class CallGraph {
                 declared.add(t);
             }
         }
-        FileContext ctx = new FileContext(pkg, List.copyOf(singles), List.copyOf(stars), Map.copyOf(local),
-                List.copyOf(statics));
+        FileContext ctx = new FileContext(imports, Map.copyOf(local));
         String relative = sources.relative(file);
         Map<Node, Integer> ids = new IdentityHashMap<>();
         lambdaFieldNames.clear();
@@ -1450,15 +1438,7 @@ public final class CallGraph {
     /** import static w.s.Core.util か import static w.s.Core.* で、その名前のメソッドを持つクラス */
     private List<String> staticImportTypes(FileContext ctx, String name) {
         List<String> out = new ArrayList<>();
-        for (String imp : ctx.statics()) {
-            String type;
-            if (imp.endsWith(".*")) {
-                type = imp.substring(0, imp.length() - 2);
-            } else if (imp.endsWith("." + name)) {
-                type = imp.substring(0, imp.length() - name.length() - 1);
-            } else {
-                continue;
-            }
+        for (String type : ctx.imports().staticTypes(name)) {
             if (types.containsKey(type) && declaresMethod(type, name) && !out.contains(type)) {
                 out.add(type);
             }
@@ -1926,21 +1906,7 @@ public final class CallGraph {
         if (local != null) {
             return local;
         }
-        for (String imp : ctx.singles()) {
-            if (imp.endsWith("." + name)) {
-                return types.containsKey(imp) ? imp : null;
-            }
-        }
-        String same = ctx.pkg().isEmpty() ? name : ctx.pkg() + "." + name;
-        if (types.containsKey(same)) {
-            return same;
-        }
-        for (String star : ctx.stars()) {
-            if (types.containsKey(star + "." + name)) {
-                return star + "." + name;
-            }
-        }
-        return null;
+        return ctx.imports().resolve(name, types::containsKey);
     }
 
     // ---- 調べる ----

@@ -1,7 +1,6 @@
 package mybatissqlsearch.javasrc;
 
 import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.CallableDeclaration;
@@ -133,7 +132,7 @@ public final class CallerFinder {
      * @param typeParamBounds    型変数の上限の型の名前（上限が無ければ空文字。typeParams と同じ順）
      * @param typeVarFields      型変数の型のフィールド（M mapper）の名前から、型変数の位置へ
      */
-    private record ClassInfo(String pkg, List<String> imports, String superName, Map<String, String> mapperFields,
+    private record ClassInfo(Imports imports, String superName, Map<String, String> mapperFields,
                              Map<String, String> mapperMethods, List<String> superArgNamespaces, List<String> superArgs,
                              List<String> typeParams, List<String> typeParamBounds, Map<String, Integer> typeVarFields) {
     }
@@ -188,7 +187,7 @@ public final class CallerFinder {
      * @param owner     ほかのオブジェクトのフィールドやメソッドのとき（deps.userMapper().findById()）、そのオブジェクトの型の名前
      */
     private record Pending(Caller caller, List<String> classes, String member, boolean viaMethod, String method,
-                           Set<String> guessed, String owner, List<String> imports, String pkg) {
+                           Set<String> guessed, String owner, Imports imports) {
     }
 
     private final Map<String, ClassInfo> classes = new HashMap<>();
@@ -357,13 +356,9 @@ public final class CallerFinder {
         if (name.contains(".")) {
             return name;
         }
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic() && !imp.isAsterisk() && imp.getNameAsString().endsWith("." + name)) {
-                return imp.getNameAsString();
-            }
-        }
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
-        return pkg.isEmpty() ? name : pkg + "." + name;
+        Imports imports = Imports.of(unit);
+        String single = imports.single(name);
+        return single != null ? single : imports.samePackage(name);
     }
 
     /**
@@ -498,7 +493,7 @@ public final class CallerFinder {
             // 親クラスの baseMapper か getBaseMapper() からの呼び出しは、すべてのクラスを調べてから決める
             if (BASE_MAPPER_NAMES.contains(inherited)) {
                 libraryPending.add(new Pending(callerAt(at), enclosingClasses(at), inherited, false, method, Set.of(),
-                        null, List.of(), ""));
+                        null, Imports.NONE));
             }
             return;
         }
@@ -726,13 +721,8 @@ public final class CallerFinder {
             String full = simple;
             return FOREIGN_PACKAGES.stream().anyMatch(full::startsWith);
         }
-        for (ImportDeclaration imp : unit.getImports()) {
-            String in = imp.getNameAsString();
-            if (!imp.isStatic() && !imp.isAsterisk() && in.endsWith("." + simple)) {
-                return FOREIGN_PACKAGES.stream().anyMatch(in::startsWith);
-            }
-        }
-        return false;
+        String in = Imports.of(unit).single(simple);
+        return in != null && FOREIGN_PACKAGES.stream().anyMatch(in::startsWith);
     }
 
     /** 呼び出しの相手が、SqlSession（SqlSessionTemplate を含む）の型で宣言した変数か */
@@ -1095,13 +1085,7 @@ public final class CallerFinder {
 
     /** ファイルのクラスの、親クラスの名前と、mapper の型のフィールドを記録する */
     private void recordClasses(CompilationUnit unit) {
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
-        List<String> imports = new ArrayList<>();
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic()) {
-                imports.add(imp.getNameAsString() + (imp.isAsterisk() ? ".*" : ""));
-            }
-        }
+        Imports imports = Imports.of(unit);
         for (TypeDeclaration<?> t : unit.findAll(TypeDeclaration.class)) {
             Optional<String> fqn = t.getFullyQualifiedName();
             if (fqn.isEmpty()) {
@@ -1159,7 +1143,7 @@ public final class CallerFinder {
                     }
                 }
             }
-            classes.putIfAbsent(fqn.get(), new ClassInfo(pkg, List.copyOf(imports), superName, fields, methods,
+            classes.putIfAbsent(fqn.get(), new ClassInfo(imports, superName, fields, methods,
                     List.copyOf(superArgs), List.copyOf(argNames), List.copyOf(typeParams), List.copyOf(bounds),
                     typeVarFields));
             classesBySimple.computeIfAbsent(t.getNameAsString(), k -> new LinkedHashSet<>()).add(fqn.get());
@@ -1213,27 +1197,23 @@ public final class CallerFinder {
 
     /** 親クラスのパッケージ付きの名前。調べたクラスに無ければ null */
     private String superOf(ClassInfo info) {
-        return info.superName() == null ? null : resolveClass(info.superName(), info.imports(), info.pkg());
+        return info.superName() == null ? null : resolveClass(info.superName(), info.imports());
     }
 
-    /** ソースに書いた型の名前を、import とパッケージから、調べたクラスのパッケージ付きの名前にする。無ければ null */
-    private String resolveClass(String name, List<String> imports, String pkg) {
+    /**
+     * ソースに書いた型の名前を、import とパッケージから、調べたクラスのパッケージ付きの名前にする。無ければ null。
+     * import から決まらなくても、その単純名のクラスが 1 つだけなら、そのクラスとする。ただし、名指しの import が
+     * ほかのクラスを指していれば null
+     */
+    private String resolveClass(String name, Imports imports) {
         if (classes.containsKey(name)) {
             return name;
         }
         String simple = name.substring(name.lastIndexOf('.') + 1);
         Set<String> candidates = classesBySimple.getOrDefault(simple, Set.of());
-        for (String imp : imports) {
-            if (imp.endsWith("." + simple) && candidates.contains(imp)) {
-                return imp;
-            }
-            if (imp.endsWith(".*") && candidates.contains(imp.substring(0, imp.length() - 1) + simple)) {
-                return imp.substring(0, imp.length() - 1) + simple;
-            }
-        }
-        String same = pkg.isEmpty() ? simple : pkg + "." + simple;
-        if (candidates.contains(same)) {
-            return same;
+        String resolved = imports.resolve(simple, candidates::contains);
+        if (resolved != null || imports.single(simple) != null) {
+            return resolved;
         }
         return candidates.size() == 1 ? candidates.iterator().next() : null;
     }
@@ -1334,7 +1314,7 @@ public final class CallerFinder {
         for (Pending p : pending) {
             Set<String> namespaces = p.guessed();
             if (p.owner() != null) {
-                String cls = resolveClass(p.owner(), p.imports(), p.pkg());
+                String cls = resolveClass(p.owner(), p.imports());
                 String ns = cls == null ? null
                         : p.viaMethod() ? inheritedMethod(cls, p.member(), 0) : inheritedField(cls, p.member(), 0);
                 namespaces = ns == null ? Set.of() : Set.of(ns);
@@ -1473,7 +1453,7 @@ public final class CallerFinder {
         if (undeclared != null) {
             String guess = guessFromName(undeclared);
             pending.add(new Pending(callerAt(at), enclosingClasses(at), undeclared, false, method,
-                    guess == null ? Set.of() : namespaces(unit, guess), null, List.of(), ""));
+                    guess == null ? Set.of() : namespaces(unit, guess), null, Imports.NONE));
             return Set.of();
         }
         String type = typeOf(scope, at);
@@ -1506,26 +1486,20 @@ public final class CallerFinder {
         if (scope instanceof EnclosedExpr e) {
             return memberPending(unit, e.getInner(), method, at);
         }
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
-        List<String> imports = new ArrayList<>();
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic()) {
-                imports.add(imp.getNameAsString() + (imp.isAsterisk() ? ".*" : ""));
-            }
-        }
+        Imports imports = Imports.of(unit);
         if (scope instanceof MethodCallExpr m && m.getArguments().isEmpty()) {
             if (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr) {
                 return new Pending(callerAt(at), enclosingClasses(at), m.getNameAsString(), true, method, Set.of(),
-                        null, imports, pkg);
+                        null, imports);
             }
             String owner = ownerType(m.getScope().get(), at);
             return owner == null || owner.isEmpty() ? null : new Pending(callerAt(at), List.of(), m.getNameAsString(),
-                    true, method, Set.of(), owner, imports, pkg);
+                    true, method, Set.of(), owner, imports);
         }
         if (scope instanceof FieldAccessExpr f && !(f.getScope() instanceof ThisExpr)) {
             String owner = ownerType(f.getScope(), at);
             return owner == null || owner.isEmpty() ? null : new Pending(callerAt(at), List.of(), f.getNameAsString(),
-                    false, method, Set.of(), owner, imports, pkg);
+                    false, method, Set.of(), owner, imports);
         }
         return null;
     }
@@ -1685,7 +1659,7 @@ public final class CallerFinder {
             if (index == null) {
                 continue;
             }
-            Set<String> bounds = namespacesFor(info.typeParamBounds().get(index), info.imports(), info.pkg());
+            Set<String> bounds = namespacesFor(info.typeParamBounds().get(index), info.imports());
             if (bounds.isEmpty()) {
                 return Set.of();
             }
@@ -1699,7 +1673,7 @@ public final class CallerFinder {
                 String arg = child.superArgs().get(at);
                 int own = child.typeParams().indexOf(arg);
                 if (own < 0) {
-                    Set<String> ns = namespacesFor(arg, child.imports(), child.pkg());
+                    Set<String> ns = namespacesFor(arg, child.imports());
                     return ns.isEmpty() ? bounds : ns;
                 }
                 at = own;
@@ -1736,7 +1710,7 @@ public final class CallerFinder {
                 result.addAll(deeper);
                 continue;
             }
-            Set<String> ns = namespacesFor(arg, info.imports(), info.pkg());
+            Set<String> ns = namespacesFor(arg, info.imports());
             if (ns.isEmpty()) {
                 return null;
             }
@@ -1746,25 +1720,17 @@ public final class CallerFinder {
     }
 
     /** 型の名前を、import とパッケージから namespace に結び付ける（ファイルの構文木の無いとき） */
-    private Set<String> namespacesFor(String type, List<String> imports, String pkg) {
+    private Set<String> namespacesFor(String type, Imports imports) {
         if (type.contains(".")) {
             return idsByNamespace.containsKey(type) || superOf.containsKey(type) || subsOf.containsKey(type)
                     ? Set.of(type) : Set.of();
         }
         Set<String> candidates = namespacesBySimple.getOrDefault(type, Set.of());
-        for (String imp : imports) {
-            if (imp.endsWith("." + type)) {
-                return candidates.contains(imp) ? Set.of(imp) : Set.of();
-            }
-            if (imp.endsWith(".*") && candidates.contains(imp.substring(0, imp.length() - 1) + type)) {
-                return Set.of(imp.substring(0, imp.length() - 1) + type);
-            }
+        String resolved = imports.resolve(type, candidates::contains);
+        if (resolved != null) {
+            return Set.of(resolved);
         }
-        String same = pkg.isEmpty() ? type : pkg + "." + type;
-        if (candidates.contains(same)) {
-            return Set.of(same);
-        }
-        return candidates.size() == 1 ? candidates : Set.of();
+        return imports.single(type) == null && candidates.size() == 1 ? candidates : Set.of();
     }
 
     /** 変数・引数・フィールドの宣言が見つからない名前。宣言があれば null */
@@ -1827,57 +1793,50 @@ public final class CallerFinder {
         if (candidates.isEmpty()) {
             return candidates;
         }
-        Set<String> chosen = new LinkedHashSet<>();
-        // 同じ単純名のほかのクラス（MapStruct の UserMapper など）を import していれば、mapper ではない
-        boolean importsOther = false;
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (imp.isStatic()) {
-                continue;
-            }
-            if (imp.isAsterisk()) {
-                String name = imp.getNameAsString() + "." + type;
-                if (candidates.contains(name)) {
-                    chosen.add(name);
-                } else if (candidates.contains(nestedByDotted.get(name))) {
-                    chosen.add(nestedByDotted.get(name));
-                }
-            } else if (imp.getNameAsString().endsWith("." + type)) {
-                String name = imp.getNameAsString();
-                if (candidates.contains(name)) {
-                    chosen.add(name);
-                } else if (candidates.contains(nestedByDotted.get(name))) {
-                    chosen.add(nestedByDotted.get(name));
-                } else {
-                    importsOther = true;
-                }
-            }
-        }
-        if (!chosen.isEmpty()) {
-            return chosen;
-        }
-        if (importsOther) {
-            return Set.of();
-        }
-        String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
-        String samePackage = pkg.isEmpty() ? type : pkg + "." + type;
-        if (candidates.contains(samePackage)) {
-            return Set.of(samePackage);
-        }
-        // 同じパッケージか同じファイルに、同じ単純名のほかのクラス（MapStruct の UserMapper など）があれば、mapper ではない
+        // 同じファイルに書いた同じ単純名の型は、import より優先する。入れ子の mapper インターフェース（Outer.InnerMapper）か、
+        // mapper ではないクラス（MapStruct の UserMapper など）
         List<com.github.javaparser.ast.body.TypeDeclaration> own = unit.findAll(
                 com.github.javaparser.ast.body.TypeDeclaration.class, t -> t.getNameAsString().equals(type));
         for (com.github.javaparser.ast.body.TypeDeclaration<?> t : own) {
-            // 同じファイルに書いた入れ子の mapper インターフェース（Outer.InnerMapper）
-            String fqn = t.getFullyQualifiedName().orElse("");
-            String ns = nestedByDotted.getOrDefault(fqn, fqn);
-            if (candidates.contains(ns)) {
+            String ns = namespaceOf(t.getFullyQualifiedName().orElse(""), candidates);
+            if (ns != null) {
                 return Set.of(ns);
             }
         }
-        if (!own.isEmpty() || sources.hasTypeFile(pkg, type)) {
+        if (!own.isEmpty()) {
             return Set.of();
         }
+        // 名指しの import、同じパッケージ、* の import の順に探す。名指しの import か同じパッケージのファイルが
+        // ほかのクラス（MapStruct の UserMapper など）なら、mapper ではない
+        Imports imports = Imports.of(unit);
+        String single = imports.single(type);
+        if (single != null) {
+            String ns = namespaceOf(single, candidates);
+            return ns == null ? Set.of() : Set.of(ns);
+        }
+        String samePackage = namespaceOf(imports.samePackage(type), candidates);
+        if (samePackage != null) {
+            return Set.of(samePackage);
+        }
+        if (sources.hasTypeFile(imports.pkg(), type)) {
+            return Set.of();
+        }
+        for (String star : imports.stars()) {
+            String ns = namespaceOf(star + "." + type, candidates);
+            if (ns != null) {
+                return Set.of(ns);
+            }
+        }
         return candidates;
+    }
+
+    /** 型の名前（入れ子の型は Outer.Inner の形）の namespace。candidates に無ければ null */
+    private String namespaceOf(String name, Set<String> candidates) {
+        if (candidates.contains(name)) {
+            return name;
+        }
+        String nested = nestedByDotted.get(name);
+        return nested != null && candidates.contains(nested) ? nested : null;
     }
 
     /** いま調べているファイルの、呼び出しの場所 */

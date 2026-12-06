@@ -1,7 +1,6 @@
 package mybatissqlsearch.javasrc;
 
 import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
@@ -422,13 +421,7 @@ final class ExprEvaluator {
             }
         }
         if (scope.isEmpty() && ctx.unit() != null) {
-            for (ImportDeclaration imp : ctx.unit().getImports()) {
-                String full = imp.getNameAsString();
-                String name = m.getNameAsString();
-                if (!imp.isStatic() || !imp.isAsterisk() && !full.endsWith("." + name)) {
-                    continue;
-                }
-                String typeName = imp.isAsterisk() ? full : full.substring(0, full.length() - name.length() - 1);
+            for (String typeName : Imports.of(ctx.unit()).staticTypes(m.getNameAsString())) {
                 resolveType(typeName, new Ctx(ctx.unit(), null, null)).ifPresent(t -> addWithParents(t, out));
             }
         }
@@ -788,19 +781,7 @@ final class ExprEvaluator {
     }
 
     private Optional<String> staticImportValue(String name, CompilationUnit unit) {
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic()) {
-                continue;
-            }
-            String full = imp.getNameAsString();
-            String typeName;
-            if (imp.isAsterisk()) {
-                typeName = full;
-            } else if (full.endsWith("." + name)) {
-                typeName = full.substring(0, full.length() - name.length() - 1);
-            } else {
-                continue;
-            }
+        for (String typeName : Imports.of(unit).staticTypes(name)) {
             Optional<JavaSources.TypeLocation> t = resolveType(typeName, new Ctx(unit, null, null));
             if (t.isPresent()) {
                 Optional<String> v = ownFieldValueGuarded(name, t.get());
@@ -847,16 +828,17 @@ final class ExprEvaluator {
             }
             return Optional.empty();
         }
-        String preferPackage = pkg;
-        if (ctx.unit() != null) {
-            for (ImportDeclaration imp : ctx.unit().getImports()) {
-                String n = imp.getNameAsString();
-                if (!imp.isStatic() && !imp.isAsterisk() && n.endsWith("." + last)) {
-                    preferPackage = n.substring(0, n.length() - last.length() - 1);
-                }
-            }
-        }
+        // 名指しの import、同じパッケージ、* の import の順に、その単純名のファイルがあるパッケージを優先する
+        Imports imports = ctx.unit() == null ? Imports.NONE : Imports.of(ctx.unit());
+        String resolved = imports.resolve(last, n -> sources.hasTypeFile(packageOf(n), last));
+        String single = imports.single(last);
+        String preferPackage = resolved != null ? packageOf(resolved) : single != null ? packageOf(single) : pkg;
         return sources.findType(last, preferPackage);
+    }
+
+    private static String packageOf(String typeName) {
+        int dot = typeName.lastIndexOf('.');
+        return dot < 0 ? "" : typeName.substring(0, dot);
     }
 
     private static <T> List<T> concat(List<? extends T> a, List<? extends T> b) {

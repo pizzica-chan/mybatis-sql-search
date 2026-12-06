@@ -403,3 +403,20 @@
   - `app.js` の `gapText` と `CallerFinder` の `inheritedMapperName` で、前の関数のドキュメントのコメントが新しく足した関数の上に残っていた
   - 変更していない `CallGraph`、`WebServer`、`app.js` にも、ドキュメントのコメントが 2 つ重なった所や、別の宣言の上に離れて残った所があった
 
+## 2026-12-06 コードベース全体のリファクタリングの見直し
+
+- 観点: 技術的な正しさ（呼び出し元の漏れと誤り）、横展開（同じ知識を複数の場所に書いていないか）、日本語の表記
+- 範囲: `src/main/java` と `src/main/resources/web` の全体。行数の多いクラス（`WebServer`、`CallGraph`、`CallerFinder`、`VariableTracer`、`ExprEvaluator`）と `app.js` は、メソッドの一覧と、import を読む所と検索の書き方を扱う所を読んだ。`CallGraph`、`CallerFinder`、`VariableTracer` の型の推定のほかの部分、SQL の解析（`sql/`）、テストのコードは対象外
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 3 件。3 件を直した（この記録と同じコミット）。勧めないとしたものが 2 件（`app.js` を複数のファイルに分けること、`CallerFinder` と `CallGraph` を 1 つにまとめること）
+  - 型の単純名を import から決める処理が 5 つのクラスの 12 か所にあり、優先の順番がそろっていなかった。`CallerFinder` では `*` の import を同じパッケージより先に見ていて、名指しの import と `*` の import を同じ重みで扱う所もあった。同じ単純名の mapper が 2 つあると、もう一方の mapper の呼び出し元に出すことや、親クラスのフィールドからの呼び出しが漏れることがあった。static import も名指しのものより先に `*` のものを見ていた。`Imports` にまとめ、Java と同じ順番にした
+  - 絞り込みの条件の名前（`table:`、`cond:` など）を、`SearchQuery` と `app.js` の両方に書いていた。`SearchQuery` の一覧をページに埋め込み、`app.js` はそれを使うようにした。検索語の区切り方（`"..."` の扱い）は、画面で入力のたびに使うので、両方に残した
+  - `WebServer` が 2,100 行あり、HTTP の受け付けと、呼び出しの木の作り置き、影響範囲と呼び出しの流れの JSON、CSV の書き方が 1 つのクラスに入っていた。`CallGraphCache`、`GraphJson`、`ImpactJson`、`Csv` に分けた
+
+## 2026-12-06 リファクタリングのセルフレビューとデバッグ
+
+- 観点: 技術的な正しさ（呼び出し元の漏れと誤り、速さ）、横展開、日本語の表記
+- 範囲: 5b91b4b からのコミットしていない変更のすべて（`Imports` と、それを使う `CallGraph`、`CallerFinder`、`ExprEvaluator`、`VariableTracer`、`LibraryMappers`、`SearchQuery`、`WebServer` から分けた 4 つのクラス、`app.js`、`index.html`、README、テスト）。同じ単純名の型が 2 つあるときの境界の場合（入れ子の型の import、パッケージの無いファイル、同じパッケージの mapper ではないクラス、呼び出しの木、定数のクラス）を試験用のソースで動かした。大きなプロジェクトで、読み込みと呼び出しの木を作る時間を変更前と比べた（どちらも変わらない）。画面では「条件を組み立てる」が検索欄の条件を読み取る所だけを確かめた
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 1 件。1 件を直した（この記録と同じコミット）。境界の場合のテストを 5 件足した
+  - `app.js` で、絞り込みの条件の名前かどうかを `Object.hasOwn` で調べていた。`app.js` のほかの所は新しいブラウザでしか動かない書き方を使っていないので、古いブラウザ（Chrome 92 以前など）でも動く `Object.prototype.hasOwnProperty.call` にした

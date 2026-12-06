@@ -27,7 +27,7 @@ class ImpactCsvTest {
         LoadResult result = MapperScanner.load(root, null);
         CallGraph g = CallGraph.build(new JavaSources(root, result.sourceFiles(), w -> { }), result.sourceFiles(), n -> { });
         List<Integer> idxs = IntStream.range(0, result.statements().size()).boxed().toList();
-        String csv = WebServer.impactCsvText(g, result.statements(), Impact.analyze(g, result.statements(), idxs));
+        String csv = ImpactJson.impactCsvText(g, result.statements(), Impact.analyze(g, result.statements(), idxs));
         rows = Arrays.asList(csv.split("\r?\n"));
     }
 

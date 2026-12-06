@@ -29,7 +29,7 @@ class DaoPrefixCsvTest {
                 idx = i;
             }
         }
-        String csv = WebServer.impactCsvText(g, list, Impact.analyze(g, list, List.of(idx)));
+        String csv = ImpactJson.impactCsvText(g, list, Impact.analyze(g, list, List.of(idx)));
         // 印と呼び出しの経路の列
         List<String> cols = Arrays.stream(csv.split("\r?\n")).skip(1)
                 .map(r -> r.substring(1, r.length() - 1).split("\",\"", -1))

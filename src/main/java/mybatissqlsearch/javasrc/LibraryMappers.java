@@ -1,7 +1,6 @@
 package mybatissqlsearch.javasrc;
 
 import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.ast.type.Type;
@@ -146,14 +145,14 @@ public final class LibraryMappers {
         if (name.contains(".")) {
             return name;
         }
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic() && !imp.isAsterisk() && imp.getNameAsString().endsWith("." + name)) {
-                return imp.getNameAsString();
-            }
+        Imports imports = Imports.of(unit);
+        String single = imports.single(name);
+        if (single != null) {
+            return single;
         }
-        for (ImportDeclaration imp : unit.getImports()) {
-            if (!imp.isStatic() && imp.isAsterisk() && Library.isLibraryPackage(imp.getNameAsString())) {
-                return imp.getNameAsString() + "." + name;
+        for (String star : imports.stars()) {
+            if (Library.isLibraryPackage(star)) {
+                return star + "." + name;
             }
         }
         return name;

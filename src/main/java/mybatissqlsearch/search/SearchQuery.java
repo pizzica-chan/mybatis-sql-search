@@ -3,6 +3,7 @@ package mybatissqlsearch.search;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -53,22 +54,51 @@ public final class SearchQuery {
                           boolean negate) {
     }
 
-    private static final List<String> FILTER_KINDS = List.of(
-            "table", "select", "insert", "update", "delete", "col", "column", "source", "db", "parse", "called", "file");
+    /** テーブルの条件の名前。table のほかはテーブルを読む・作る・更新する・削除する文 */
+    private static final List<String> TABLE_KINDS = List.of("table", "select", "insert", "update", "delete");
+    /** 句を問わない列の条件の名前 */
+    private static final List<String> COLUMN_KINDS = List.of("col", "column");
+    /** テーブルと列のほかの条件の名前 */
+    private static final List<String> OTHER_KINDS = List.of("source", "db", "parse", "called", "file");
+    private static final List<String> FILTER_KINDS = java.util.stream.Stream.of(TABLE_KINDS, COLUMN_KINDS, OTHER_KINDS)
+            .flatMap(List::stream).toList();
 
-    /** 句を指定する列の条件の名前と、その句。 */
-    private static final Map<String, Set<Clause>> CLAUSE_KINDS = Map.ofEntries(
-            Map.entry("where", EnumSet.of(Clause.WHERE)),
-            Map.entry("join", EnumSet.of(Clause.JOIN)),
-            Map.entry("cond", EnumSet.of(Clause.WHERE, Clause.JOIN, Clause.HAVING)),
-            Map.entry("group", EnumSet.of(Clause.GROUP)),
-            Map.entry("groupby", EnumSet.of(Clause.GROUP)),
-            Map.entry("having", EnumSet.of(Clause.HAVING)),
-            Map.entry("order", EnumSet.of(Clause.ORDER)),
-            Map.entry("orderby", EnumSet.of(Clause.ORDER)),
-            Map.entry("set", EnumSet.of(Clause.SET)),
-            Map.entry("value", EnumSet.of(Clause.VALUE)),
-            Map.entry("selcol", EnumSet.of(Clause.SELECT)));
+    /**
+     * 句を指定する列の条件の名前と、その句。句が 1 つの名前は、その句の正式な名前を先に、別の書き方（groupby など）を
+     * あとに並べる。画面の「条件を組み立てる」は句から条件の名前を作るときに最初の名前を使う
+     */
+    private static final Map<String, Set<Clause>> CLAUSE_KINDS = clauseKinds();
+
+    private static Map<String, Set<Clause>> clauseKinds() {
+        Map<String, Set<Clause>> m = new LinkedHashMap<>();
+        m.put("selcol", EnumSet.of(Clause.SELECT));
+        m.put("join", EnumSet.of(Clause.JOIN));
+        m.put("where", EnumSet.of(Clause.WHERE));
+        m.put("group", EnumSet.of(Clause.GROUP));
+        m.put("having", EnumSet.of(Clause.HAVING));
+        m.put("order", EnumSet.of(Clause.ORDER));
+        m.put("set", EnumSet.of(Clause.SET));
+        m.put("value", EnumSet.of(Clause.VALUE));
+        m.put("cond", EnumSet.of(Clause.WHERE, Clause.JOIN, Clause.HAVING));
+        m.put("groupby", EnumSet.of(Clause.GROUP));
+        m.put("orderby", EnumSet.of(Clause.ORDER));
+        return Collections.unmodifiableMap(m);
+    }
+
+    /**
+     * 画面に渡す、絞り込みの条件の名前の一覧。画面は検索欄の語が条件かどうかを、この一覧で見分ける。
+     * clauseKinds の値は {@link Clause} の名前
+     */
+    public static Map<String, Object> syntax() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("tableKinds", TABLE_KINDS);
+        m.put("columnKinds", COLUMN_KINDS);
+        m.put("otherKinds", OTHER_KINDS);
+        Map<String, List<String>> clauses = new LinkedHashMap<>();
+        CLAUSE_KINDS.forEach((kind, set) -> clauses.put(kind, set.stream().map(Enum::name).toList()));
+        m.put("clauseKinds", clauses);
+        return m;
+    }
 
     /**
      * @param mode          AND / OR / 正規表現
@@ -150,7 +180,7 @@ public final class SearchQuery {
         if (at >= 0) {
             // col@where,join:列
             String base = kind.substring(0, at);
-            if (!base.equals("col") && !base.equals("column")) {
+            if (!COLUMN_KINDS.contains(base)) {
                 return null;
             }
             for (String c : kind.substring(at + 1).split(",")) {
@@ -189,8 +219,7 @@ public final class SearchQuery {
     }
 
     private static boolean isNameFilter(String kind) {
-        return !kind.equals("source") && !kind.equals("db") && !kind.equals("parse") && !kind.equals("called")
-                && !kind.equals("file");
+        return !OTHER_KINDS.contains(kind);
     }
 
     /** テーブル名・列名の * と ? を正規表現にする。大文字と小文字は区別しない。 */
