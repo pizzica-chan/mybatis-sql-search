@@ -111,6 +111,33 @@ class SqlAnalyzerTest {
     }
 
     @Test
+    void orderByAliasOrPositionCountsTheColumnsOfTheItem() {
+        SqlAnalysis alias = analyze("SELECT u.name AS n, o.total FROM users u JOIN orders o ON o.uid = u.id ORDER BY n DESC",
+                "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.ORDER), alias.columns().get("users.name"));
+        assertFalse(alias.columns().containsKey("?.n"), alias.columns().toString());
+        // 別名が列の名前と同じでも、その項目の列を ORDER BY の列にする
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.ORDER),
+                analyze("SELECT name AS name FROM users ORDER BY name", "SELECT").columns().get("users.name"));
+        SqlAnalysis position = analyze("SELECT dept_id, COUNT(*) FROM emp GROUP BY 1 ORDER BY 2 DESC, 1", "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.GROUP, Clause.ORDER), position.columns().get("emp.dept_id"));
+        SqlAnalysis grouped = analyze("SELECT YEAR(created_at) AS y, COUNT(*) AS c FROM orders GROUP BY y", "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.GROUP), grouped.columns().get("orders.created_at"));
+    }
+
+    @Test
+    void orderByOfUnionCountsTheItemsOfEachSelect() {
+        SqlAnalysis a = analyze("SELECT id FROM users UNION SELECT user_id FROM orders ORDER BY id", "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.ORDER), a.columns().get("users.id"));
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.ORDER), a.columns().get("orders.user_id"));
+        assertFalse(a.columns().containsKey("?.id"), a.columns().toString());
+        SqlAnalysis p = analyze("(SELECT id, name AS nm FROM users) UNION ALL (SELECT oid, title FROM orders) ORDER BY nm",
+                "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT, Clause.ORDER), p.columns().get("orders.title"));
+        assertEquals(EnumSet.of(Clause.SELECT), p.columns().get("orders.oid"));
+    }
+
+    @Test
     void selectStarIsRecordedAsAllColumnsOfEachTable() {
         SqlAnalysis a = analyze("SELECT * FROM users WHERE id = #{id}", "SELECT");
         assertEquals(EnumSet.of(Clause.SELECT), a.columns().get("users.*"));
@@ -277,5 +304,123 @@ class SqlAnalyzerTest {
         assertEquals("SQL が空です", empty.error());
         SqlAnalysis broken = SqlAnalyzer.analyze(List.of("SELECT FROM WHERE x"), "SELECT FROM WHERE x", "SELECT");
         assertTrue(broken.heuristic());
+    }
+
+    @Test
+    void windowAndAggregateOrderColumnsAreCounted() {
+        SqlAnalysis a = analyze("SELECT name, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) rn, "
+                + "LISTAGG(name, ',') WITHIN GROUP (ORDER BY hired), MAX(sal) KEEP (DENSE_RANK FIRST ORDER BY grade), "
+                + "STRING_AGG(code, ',' ORDER BY seq), COUNT(*) FILTER (WHERE flag = 1) FROM emp", "SELECT");
+        assertTrue(a.parsed(), a.error());
+        for (String col : List.of("emp.dept_id", "emp.salary", "emp.hired", "emp.grade", "emp.seq", "emp.flag")) {
+            assertEquals(EnumSet.of(Clause.SELECT), a.columns().get(col), col);
+        }
+        SqlAnalysis named = analyze("SELECT SUM(sal) OVER w FROM emp WINDOW w AS (PARTITION BY dept_id ORDER BY hired)",
+                "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT), named.columns().get("emp.dept_id"));
+        assertEquals(EnumSet.of(Clause.SELECT), named.columns().get("emp.hired"));
+        SqlAnalysis concat = analyze("SELECT GROUP_CONCAT(name ORDER BY seq SEPARATOR ',') FROM tags", "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT), concat.columns().get("tags.name"));
+        assertEquals(EnumSet.of(Clause.SELECT), concat.columns().get("tags.seq"));
+    }
+
+    @Test
+    void usingColumnsBelongToBothSides() {
+        SqlAnalysis a = analyze("SELECT o.id FROM users u JOIN orders o USING (user_id) JOIN items USING (order_id)",
+                "SELECT");
+        assertTrue(a.parsed(), a.error());
+        assertEquals(EnumSet.of(Clause.JOIN), a.columns().get("users.user_id"));
+        assertEquals(EnumSet.of(Clause.JOIN), a.columns().get("orders.user_id"));
+        // 左に 2 つ以上のテーブルがあれば、右のテーブルの列にだけ決める
+        assertEquals(EnumSet.of(Clause.JOIN), a.columns().get("items.order_id"));
+        assertEquals(EnumSet.of(Clause.JOIN), a.columns().get("?.order_id"));
+        // UPDATE ... FROM a JOIN b USING (k) の左は FROM のテーブルで、更新するテーブルではない
+        SqlAnalysis upd = analyze("UPDATE t SET v = a.v FROM a JOIN b USING (k) WHERE t.id = a.id", "UPDATE");
+        assertEquals(EnumSet.of(Clause.JOIN), upd.columns().get("a.k"));
+        assertEquals(null, upd.columns().get("t.k"));
+    }
+
+    @Test
+    void wholeSqlPlaceholderGivesAReadableError() {
+        SqlAnalysis a = analyze("${sql}", "SELECT");
+        assertFalse(a.parsed());
+        assertEquals("SQL の全体が値の分からない ${...} なので、構文解析できません", a.error());
+    }
+
+    @Test
+    void sqlServerBracketNamesAreParsedOnlyWhenNeeded() {
+        SqlAnalysis a = analyze("UPDATE [dbo].[Users] SET [Name] = ? WHERE [Id] = ?", "UPDATE");
+        assertTrue(a.parsed(), a.error());
+        assertEquals(EnumSet.of(Clause.SET), a.columns().get("[dbo].[Users].[Name]"));
+        // PostgreSQL の配列の添え字は、角かっこを名前としない読み方のまま
+        SqlAnalysis arr = analyze("SELECT arr[1] FROM t", "SELECT");
+        assertEquals(EnumSet.of(Clause.SELECT), arr.columns().get("t.arr"));
+    }
+
+    @Test
+    void tablesCreatedBySelectIntoAndCreateTable() {
+        assertEquals("{new_t=[C], t=[R]}", analyze("SELECT * INTO new_t FROM t WHERE f = 1", "SELECT").tables().toString());
+        assertEquals("{t2=[C], t=[R]}", analyze("CREATE TABLE t2 AS SELECT * FROM t", "INSERT").tables().toString());
+        assertEquals("{tmp_x=[D]}", analyze("DROP TABLE IF EXISTS tmp_x", "DELETE").tables().toString());
+    }
+
+    @Test
+    void jdbcCallEscapesAreParsed() {
+        SqlAnalysis a = analyze("{call proc_x(#{a}, #{b, mode=OUT, jdbcType=INTEGER})}", "SELECT");
+        assertTrue(a.parsed(), a.error());
+        assertTrue(analyze("{? = call fn_total(?)}", "SELECT").parsed());
+    }
+
+    @Test
+    void guessedWritesFollowTheKeywordBeforeTheName() {
+        // JSqlParser が読めない、データを書き換える WITH。DELETE の対象は D、INSERT の対象は C、WITH の名前はテーブルにしない
+        SqlAnalysis cte = analyze("WITH moved AS (DELETE FROM src WHERE d < ? RETURNING *) INSERT INTO dst SELECT * FROM moved",
+                "INSERT");
+        assertFalse(cte.parsed());
+        assertEquals("{src=[D], dst=[C]}", cte.tables().toString());
+        assertTrue(cte.error().startsWith("構文解析のライブラリ（JSqlParser）が"), cte.error());
+        // ON DUPLICATE KEY UPDATE と FOR UPDATE の後ろの語は、テーブルにしない
+        SqlAnalysis upsert = analyze("INSERT INTO t (id, v) SELECT id, v FROM s WHERE x = ${broken ON DUPLICATE KEY UPDATE v = 1",
+                "INSERT");
+        assertEquals("{t=[C, U], s=[R]}", upsert.tables().toString());
+        SqlAnalysis lock = analyze("SELECT * FROM t WHERE x = ${broken FOR UPDATE NOWAIT", "SELECT");
+        assertEquals("{t=[R]}", lock.tables().toString());
+        // is_delete や pre_merge のような列の名前は、DELETE や MERGE と見なさない
+        assertEquals("{t=[R]}", analyze("SELECT id, is_delete FROM t WHERE x = ${broken", "SELECT").tables().toString());
+        assertEquals("{x=[C], t=[R]}",
+                analyze("SELECT id, pre_merge INTO x FROM t WHERE y = ${broken", "SELECT").tables().toString());
+        // 構文解析できない DROP TABLE の複数のテーブルと TRUNCATE
+        assertEquals("{a=[D], b=[D]}", analyze("DROP TABLE IF EXISTS a, b", "DELETE").tables().toString());
+        assertEquals("{t=[D]}", analyze("TRUNCATE TABLE t ${broken", "DELETE").tables().toString());
+    }
+
+    @Test
+    void dropOfIndexIsNotATable() {
+        assertEquals("{}", analyze("DROP INDEX idx_users_name", "DELETE").tables().toString());
+        assertEquals("{v=[D]}", analyze("DROP VIEW v", "DELETE").tables().toString());
+    }
+
+    @Test
+    void generatorConditionBeforeValueIsParsed() {
+        // MyBatis Generator の Example_Where_Clause。${criterion.condition} には「name =」のような列と演算子が入る
+        String single = "select id, name from users WHERE ( ${criterion.condition} #{criterion.value} ) "
+                + "order by ${orderByClause}";
+        String between = "select id, name from users WHERE ( ${criterion.condition} #{criterion.value} "
+                + "and #{criterion.secondValue} ) order by ${orderByClause}";
+        SqlAnalysis a = SqlAnalyzer.analyze(List.of(single, between), single, "SELECT");
+        assertTrue(a.parsed(), a.error());
+        assertEquals(0, a.failed(), a.error());
+        assertEquals(EnumSet.of(Clause.SELECT), a.columns().get("users.name"));
+    }
+
+    @Test
+    void guessingIgnoresCommentsAndStrings() {
+        SqlAnalysis a = analyze("SELECT a FROM t1 -- JOIN old_t ON x\nWHERE a = 'FROM fake_t' AND b = 'it''s FROM q' "
+                + "CONNECT BY PRIOR ??? x", "SELECT");
+        assertTrue(a.heuristic());
+        assertEquals("t1(R)", a.tablesLabel());
+        SqlAnalysis d = analyze("DELETE /* FROM old_t */ FROM t2 WHERE a = 'INTO x' ON SOMETHING STRANGE ((", "DELETE");
+        assertTrue(d.heuristic());
+        assertEquals("t2(D)", d.tablesLabel());
     }
 }

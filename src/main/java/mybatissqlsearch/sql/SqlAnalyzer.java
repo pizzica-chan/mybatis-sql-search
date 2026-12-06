@@ -24,6 +24,8 @@ import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.Statements;
+import net.sf.jsqlparser.statement.create.table.CreateTable;
+import net.sf.jsqlparser.statement.drop.Drop;
 import net.sf.jsqlparser.statement.delete.Delete;
 import net.sf.jsqlparser.statement.insert.Insert;
 import net.sf.jsqlparser.statement.merge.Merge;
@@ -109,21 +111,34 @@ public final class SqlAnalyzer {
                     orderByAppearance(tables, fallback), columns);
         }
         Map<String, Set<Op>> guessed = new LinkedHashMap<>();
+        // INSERT INTO a、UPDATE a、DELETE FROM a、MERGE INTO a のように、名前の直前の語で書き込みを推定する。
+        // INSERT ALL INTO a ... INTO b ... の b や、WITH d AS (DELETE FROM a ...) INSERT INTO b ... の a も書き込み先にする
+        Map<String, String> writes = TableExtractor.writeTargets(fallback);
+        Set<String> withNames = TableExtractor.withNames(fallback);
         boolean first = true;
         for (String name : TableExtractor.extract(fallback).split(",\\s*")) {
-            if (name.isEmpty() || isDummyTable(name)) {
+            String upper = name.toUpperCase(Locale.ROOT);
+            if (name.isEmpty() || isDummyTable(name) || withNames.contains(upper)) {
                 continue;
             }
-            Op op = Op.R;
-            if (first) {
-                op = switch (type) {
+            Set<Op> ops = guessed.computeIfAbsent(name, k -> EnumSet.noneOf(Op.class));
+            String w = writes.get(upper);
+            if (w != null) {
+                w.chars().forEach(ch -> ops.add(Op.valueOf(String.valueOf((char) ch))));
+                if (w.equals("C") && UPSERT.matcher(fallback).find() && writes.size() == 1) {
+                    ops.add(Op.U);
+                }
+            } else if (first && writes.isEmpty()) {
+                // 書き込み先を語から決められないとき（SQL Server の INTO を省いた INSERT t ... など）は、最初のテーブルにする
+                ops.add(switch (type) {
                     case "INSERT" -> Op.C;
                     case "UPDATE" -> Op.U;
                     case "DELETE" -> Op.D;
                     default -> Op.R;
-                };
+                });
+            } else {
+                ops.add(Op.R);
             }
-            guessed.computeIfAbsent(name, k -> EnumSet.noneOf(Op.class)).add(op);
             first = false;
         }
         // SQL が空なら、推定もしていない（heuristic を false にする）
@@ -131,11 +146,51 @@ public final class SqlAnalyzer {
                 failed, failed, guessed, Map.of());
     }
 
+    /** 構文解析できない INSERT のうち、行があれば更新するもの（MySQL と PostgreSQL の書き方） */
+    private static final java.util.regex.Pattern UPSERT = java.util.regex.Pattern.compile(
+            "(?i)\\bON\\s+DUPLICATE\\s+KEY\\s+UPDATE\\b|\\bDO\\s+UPDATE\\b");
+
     /** 置き換えた SQL と、仮の名前から元の ${...} への対応。 */
     private record Prepared(String sql, Map<String, String> placeholders) {
     }
 
+    /**
+     * 構文解析で読めない、テーブルと列の取り出しには関係しない句。SQL Server の OUTPUT inserted.id（INTO @t を含む）と、
+     * MySQL の LOCK IN SHARE MODE
+     */
+    private static final Pattern UNSUPPORTED_CLAUSES = Pattern.compile(
+            "(?i)\\bOUTPUT\\s+(?:INSERTED|DELETED)\\b.*?(?=\\bVALUES\\b|\\bSELECT\\b|\\bWHERE\\b|\\bFROM\\b|\\bDEFAULT\\s+VALUES\\b|$)"
+                    + "|\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b", Pattern.DOTALL);
+
+    private static final Pattern JDBC_CALL = Pattern.compile(
+            "(?is)\\s*\\{\\s*(?:\\?\\s*=\\s*)?call\\s+(.*?)\\s*}\\s*;?\\s*");
+
     private static Parsed parse(String sql) throws Exception {
+        // <select>${sql}</select> のように、SQL の全体を ${...} で受け取る文
+        if (DOLLAR_PARAM.matcher(sql).replaceAll("").isBlank()) {
+            throw new IllegalArgumentException("SQL の全体が値の分からない ${...} なので、構文解析できません");
+        }
+        // statementType="CALLABLE" の文で書く JDBC のエスケープ（{call p(?)}、{? = call f(?)}）は、CALL 文として読む
+        Matcher call = JDBC_CALL.matcher(sql);
+        if (call.matches()) {
+            sql = "CALL " + call.group(1);
+        }
+        try {
+            return parseOnce(sql);
+        } catch (Exception e) {
+            String cleaned = UNSUPPORTED_CLAUSES.matcher(sql).replaceAll(" ");
+            if (cleaned.equals(sql)) {
+                throw e;
+            }
+            try {
+                return parseOnce(cleaned);
+            } catch (Exception ignored) {
+                throw e;
+            }
+        }
+    }
+
+    private static Parsed parseOnce(String sql) throws Exception {
         Prepared withNames = prepare(sql, true);
         try {
             return new Parsed(parseStatements(withNames.sql()), withNames.placeholders());
@@ -148,6 +203,17 @@ public final class SqlAnalyzer {
             if (!firstOnly.sql().equals(withNames.sql())) {
                 try {
                     return new Parsed(parseStatements(firstOnly.sql()), firstOnly.placeholders());
+                } catch (Exception ignored) {
+                    // 次の方法を試す
+                }
+            }
+            // MyBatis Generator の ${criterion.condition} #{criterion.value} のように、${...} に「列と演算子」を入れて
+            // すぐあとに値を書いたときは、仮の名前のあとに = を補う
+            Prepared asCondition = new Prepared(
+                    CONDITION_PLACEHOLDER.matcher(firstOnly.sql()).replaceAll("$1 = "), firstOnly.placeholders());
+            if (!asCondition.sql().equals(firstOnly.sql())) {
+                try {
+                    return new Parsed(parseStatements(asCondition.sql()), asCondition.placeholders());
                 } catch (Exception ignored) {
                     // 次の方法を試す
                 }
@@ -168,6 +234,8 @@ public final class SqlAnalyzer {
     }
 
     private static final Pattern FOLLOWING_PLACEHOLDER = Pattern.compile("(__MBV\\d+__)(\\s+__MBV\\d+__)+");
+
+    private static final Pattern CONDITION_PLACEHOLDER = Pattern.compile("(__MBV\\d+__)\\s*(?=\\?)");
 
     private static Prepared dropFollowingPlaceholders(Prepared p) {
         return new Prepared(FOLLOWING_PLACEHOLDER.matcher(p.sql()).replaceAll("$1"), p.placeholders());
@@ -218,7 +286,26 @@ public final class SqlAnalyzer {
     }
 
     private static Statements parseStatements(String sql) throws Exception {
-        return CCJSqlParserUtil.parseStatements(sql, EXECUTOR, p -> p.withTimeOut(5000));
+        Statements statements;
+        try {
+            statements = CCJSqlParserUtil.parseStatements(sql, EXECUTOR, p -> p.withTimeOut(5000));
+        } catch (Exception e) {
+            // SQL Server の [dbo].[Users] のような角かっこの名前。PostgreSQL の配列（a[1]）と区別できないので、
+            // 角かっこを名前として読む指定は、ふつうに読めなかったときだけ付ける
+            if (sql.indexOf('[') < 0) {
+                throw e;
+            }
+            try {
+                statements = CCJSqlParserUtil.parseStatements(sql, EXECUTOR,
+                        p -> p.withTimeOut(5000).withSquareBracketQuotation(true));
+            } catch (Exception ignored) {
+                throw e;
+            }
+        }
+        if (statements == null || statements.isEmpty()) {
+            throw new IllegalArgumentException("SQL として読める文がありません");
+        }
+        return statements;
     }
 
     static Prepared prepare(String sql, boolean keepDollarAsName) {
@@ -268,6 +355,11 @@ public final class SqlAnalyzer {
             Map<String, Set<Op>> writes = new LinkedHashMap<>();
             if (st instanceof Insert ins) {
                 addOp(writes, ins.getTable(), Op.C, aliases);
+                // MySQL の ON DUPLICATE KEY UPDATE と PostgreSQL の ON CONFLICT ... DO UPDATE は、行があれば更新する
+                if (ins.isUseDuplicate() || ins.getConflictAction() != null && ins.getConflictAction()
+                        .getConflictActionType() == net.sf.jsqlparser.statement.insert.ConflictActionType.DO_UPDATE) {
+                    addOp(writes, ins.getTable(), Op.U, aliases);
+                }
             } else if (st instanceof Update upd) {
                 addOp(writes, upd.getTable(), Op.U, aliases);
                 // MySQL の複数テーブルの UPDATE では、SET の列に付けた表の名前で、書き換える表が決まる
@@ -289,13 +381,51 @@ public final class SqlAnalyzer {
                     addOp(writes, del.getTable(), Op.D, aliases);
                 }
             } else if (st instanceof Merge merge) {
-                addOp(writes, merge.getTable(), Op.U, aliases);
-                addOp(writes, merge.getTable(), Op.C, aliases);
+                // WHEN MATCHED THEN UPDATE（Oracle の DELETE WHERE を含む）、WHEN MATCHED THEN DELETE、WHEN NOT MATCHED THEN INSERT
+                List<net.sf.jsqlparser.statement.merge.MergeOperation> ops = merge.getOperations();
+                if (ops == null || ops.isEmpty()) {
+                    addOp(writes, merge.getTable(), Op.U, aliases);
+                    addOp(writes, merge.getTable(), Op.C, aliases);
+                } else {
+                    for (var op : ops) {
+                        if (op instanceof net.sf.jsqlparser.statement.merge.MergeUpdate u) {
+                            addOp(writes, merge.getTable(), Op.U, aliases);
+                            if (u.getDeleteWhereCondition() != null) {
+                                addOp(writes, merge.getTable(), Op.D, aliases);
+                            }
+                        } else if (op instanceof net.sf.jsqlparser.statement.merge.MergeInsert) {
+                            addOp(writes, merge.getTable(), Op.C, aliases);
+                        } else if (op instanceof net.sf.jsqlparser.statement.merge.MergeDelete) {
+                            addOp(writes, merge.getTable(), Op.D, aliases);
+                        }
+                    }
+                }
             } else if (st instanceof Upsert upsert) {
                 addOp(writes, upsert.getTable(), Op.C, aliases);
                 addOp(writes, upsert.getTable(), Op.U, aliases);
             } else if (st instanceof Truncate tr) {
                 addOp(writes, tr.getTable(), Op.D, aliases);
+            } else if (st instanceof CreateTable ct) {
+                // CREATE TABLE a AS SELECT ...（一時テーブルを作る SQL）
+                addOp(writes, ct.getTable(), Op.C, aliases);
+            } else if (st instanceof Drop drop && drop.getName() != null) {
+                String dropType = drop.getType() == null ? "" : drop.getType().toUpperCase(Locale.ROOT);
+                if (dropType.endsWith("TABLE") || dropType.endsWith("VIEW")) {
+                    addOp(writes, drop.getName(), Op.D, aliases);
+                } else {
+                    // DROP INDEX や DROP SEQUENCE の名前は、テーブルではない
+                    names = new LinkedHashSet<>(names);
+                    names.remove(drop.getName().getFullyQualifiedName());
+                }
+            } else if (st instanceof PlainSelect ps && ps.getIntoTables() != null) {
+                // SQL Server と PostgreSQL の SELECT ... INTO new_table FROM ... は、テーブルを作って行を入れる。
+                // @ids や :id のような変数に入れる INTO は除く
+                for (Table t : ps.getIntoTables()) {
+                    String n = t.getFullyQualifiedName();
+                    if (n != null && !n.startsWith("@") && !n.startsWith(":")) {
+                        addOp(writes, t, Op.C, aliases);
+                    }
+                }
             }
 
             for (String name : names) {
@@ -440,6 +570,14 @@ public final class SqlAnalyzer {
         while (t.getCause() != null && t.getCause() != t) {
             t = t.getCause();
         }
+        if (t instanceof StackOverflowError) {
+            return "SQL の入れ子が深すぎて、構文解析できません";
+        }
+        // 構文解析のライブラリの不具合で起きる例外。Java の内部のエラー文は、SQL のどこが悪いかの手がかりにならない
+        if (t instanceof ClassCastException || t instanceof NullPointerException
+                || t instanceof IndexOutOfBoundsException) {
+            return "構文解析のライブラリ（JSqlParser）が、この書き方を読めませんでした（" + t.getClass().getSimpleName() + "）";
+        }
         String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
         msg = msg.strip();
         int nl = msg.indexOf('\n');
@@ -506,6 +644,33 @@ public final class SqlAnalyzer {
         public <S> Void visit(Column column, S context) {
             columnRefs.add(column);
             return super.visit(column, context);
+        }
+
+        @Override
+        public <S> Void visit(net.sf.jsqlparser.expression.AnalyticExpression a, S context) {
+            super.visit(a, context);
+            for (net.sf.jsqlparser.expression.Expression e : ColumnUsages.windowExpressions(a)) {
+                e.accept(this, context);
+            }
+            return null;
+        }
+
+        @Override
+        public <S> Void visit(net.sf.jsqlparser.expression.Function f, S context) {
+            super.visit(f, context);
+            for (net.sf.jsqlparser.expression.Expression e : ColumnUsages.functionExpressions(f)) {
+                e.accept(this, context);
+            }
+            return null;
+        }
+
+        @Override
+        public <S> Void visit(net.sf.jsqlparser.expression.MySQLGroupConcat g, S context) {
+            super.visit(g, context);
+            for (net.sf.jsqlparser.expression.Expression e : ColumnUsages.groupConcatExpressions(g)) {
+                e.accept(this, context);
+            }
+            return null;
         }
     }
 }

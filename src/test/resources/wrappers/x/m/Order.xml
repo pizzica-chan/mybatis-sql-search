@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="Order">
+<select id="list">SELECT * FROM orders</select>
+<select id="one">SELECT * FROM orders WHERE id=#{id}</select>
+<insert id="add">INSERT INTO orders (id) VALUES (#{id})</insert>
+<select id="cnt">SELECT COUNT(*) FROM orders</select>
+</mapper>

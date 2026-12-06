@@ -6,9 +6,9 @@ import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
-import com.github.javaparser.ast.expr.ThisExpr;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -34,13 +34,16 @@ final class SqlBuilderRenderer {
     private SqlBuilderRenderer() {
     }
 
-    /** SQL ビルダーの呼び出しと、その引数を評価する場所。 */
-    private record Step(MethodCallExpr call, ExprEvaluator.Ctx ctx) {
+    /**
+     * SQL ビルダーの呼び出しと、その引数を評価する場所。bound は、補助のメソッドの引数に渡した値
+     * （null なら、評価している今の値をそのまま使う）。
+     */
+    private record Step(MethodCallExpr call, ExprEvaluator.Ctx ctx, Map<String, String> bound) {
     }
 
     /** ノードの中の SQL ビルダーの呼び出しを SQL にする。SELECT などの呼び出しが無ければ空を返す。 */
     static Optional<String> render(Node scope, ExprEvaluator evaluator, ExprEvaluator.Ctx ctx) {
-        List<Step> steps = steps(scope, ctx, 0);
+        List<Step> steps = steps(scope, ctx, null, evaluator, 0);
         if (steps.stream().noneMatch(s -> MAIN.contains(s.call().getNameAsString()))) {
             return Optional.empty();
         }
@@ -48,7 +51,7 @@ final class SqlBuilderRenderer {
         for (Step step : steps) {
             List<String> args = new ArrayList<>();
             for (Expression a : step.call().getArguments()) {
-                args.add(evaluator.eval(a, step.ctx()));
+                args.add(evaluator.evalBound(a, step.ctx(), step.bound()));
             }
             b.add(step.call().getNameAsString(), args);
         }
@@ -56,10 +59,13 @@ final class SqlBuilderRenderer {
     }
 
     /**
-     * SQL ビルダーの呼び出しを、書いた順に並べる。ビルダーを引数に渡した同じクラスのメソッド
-     * （{@code addConditions(sql, p)} のような、共通の条件を足すメソッド）の中の呼び出しも、呼んだ位置に入れる。
+     * SQL ビルダーの呼び出しを、書いた順に並べる。ビルダーを引数に渡したメソッド
+     * （{@code addConditions(sql, p)} のような、共通の条件を足すメソッド）と、ビルダーを返すメソッド
+     * （{@code SqlParts.base("users").WHERE(...)} の {@code base}）の中の呼び出しも、呼んだ位置に入れる。
+     * メソッドは同じクラスと外側のクラス、親クラス、static import したもの、型の名前で呼ぶ static メソッドから探す。
      */
-    private static List<Step> steps(Node scope, ExprEvaluator.Ctx ctx, int depth) {
+    private static List<Step> steps(Node scope, ExprEvaluator.Ctx ctx, Map<String, String> bound,
+                                    ExprEvaluator evaluator, int depth) {
         List<MethodCallExpr> calls = new ArrayList<>(scope.findAll(MethodCallExpr.class,
                 m -> METHODS.contains(m.getNameAsString())));
         // 副問い合わせを別の new SQL() で組み立てた呼び出しは、それを渡した引数を評価するときに組み立てるので、ここでは除く
@@ -67,19 +73,43 @@ final class SqlBuilderRenderer {
         calls.removeIf(m -> insideBuilderArgument(m, scope) || assignedToVariableUsedInArgument(m, all));
         List<Map.Entry<Long, List<Step>>> items = new ArrayList<>();
         for (MethodCallExpr m : calls) {
-            items.add(Map.entry(position(m), List.of(new Step(m, ctx))));
+            items.add(Map.entry(position(m), List.of(new Step(m, ctx, bound))));
         }
-        if (depth < 3 && ctx.type() != null) {
+        if (depth < 3) {
             for (MethodCallExpr call : scope.findAll(MethodCallExpr.class, m -> !METHODS.contains(m.getNameAsString())
-                    && (m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr))) {
-                for (MethodDeclaration md : ctx.type().getMethodsByName(call.getNameAsString())) {
-                    if (md != ctx.method() && md.getBody().isPresent() && passesBuilder(md, call)) {
-                        List<Step> inner = steps(md.getBody().get(), ctx.withMethod(md), depth + 1);
-                        if (!inner.isEmpty()) {
-                            items.add(Map.entry(position(call), inner));
+                    && !m.getNameAsString().equals("toString"))) {
+                if (insideBuilderArgument(call, scope) || assignedToVariableUsedInArgument(call, all)) {
+                    continue;
+                }
+                MethodDeclaration found = null;
+                ExprEvaluator.Ctx calleeCtx = null;
+                for (JavaSources.TypeLocation owner : evaluator.methodOwners(call, ctx)) {
+                    for (MethodDeclaration md : owner.type().getMethodsByName(call.getNameAsString())) {
+                        if (md != ctx.method() && md.getBody().isPresent()
+                                && md.getParameters().size() == call.getArguments().size()
+                                && (passesBuilder(md, call) || isBuilderType(md.getType().asString()))
+                                && (md.isStatic() || evaluator.callsOwnMethod(call))) {
+                            found = md;
+                            calleeCtx = evaluator.calleeCtx(call, ctx, owner, md);
+                            break;
                         }
+                    }
+                    if (found != null) {
                         break;
                     }
+                }
+                if (found == null) {
+                    continue;
+                }
+                // base("users") のように渡した値を、呼ばれたメソッドの引数の値にする
+                Map<String, String> calleeBound = new HashMap<>();
+                for (int i = 0; i < call.getArguments().size(); i++) {
+                    calleeBound.put(found.getParameter(i).getNameAsString(),
+                            evaluator.evalBound(call.getArgument(i), ctx, bound));
+                }
+                List<Step> inner = steps(found.getBody().get(), calleeCtx, calleeBound, evaluator, depth + 1);
+                if (!inner.isEmpty()) {
+                    items.add(Map.entry(position(call), inner));
                 }
             }
         }
@@ -102,12 +132,16 @@ final class SqlBuilderRenderer {
             return false;
         }
         for (int i = 0; i < call.getArguments().size(); i++) {
-            String type = md.getParameter(i).getType().asString().replaceAll("<.*", "");
-            if (call.getArgument(i) instanceof NameExpr && (type.equals("SQL") || type.endsWith(".SQL"))) {
+            if (call.getArgument(i) instanceof NameExpr && isBuilderType(md.getParameter(i).getType().asString())) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isBuilderType(String type) {
+        String t = type.replaceAll("<.*", "");
+        return t.equals("SQL") || t.endsWith(".SQL");
     }
 
     /** 別の SQL ビルダーの呼び出しの引数の中にある呼び出しなら true。 */

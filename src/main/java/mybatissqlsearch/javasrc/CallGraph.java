@@ -11,6 +11,7 @@ import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
+import com.github.javaparser.ast.body.EnumConstantDeclaration;
 import com.github.javaparser.ast.body.EnumDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
@@ -69,10 +70,21 @@ public final class CallGraph {
 
     /** コンストラクターを表すメソッドの名前 */
     public static final String CONSTRUCTOR = "<init>";
+    /** static のフィールドの初期値と static の初期化ブロック（クラスを読み込んだときに動く） */
+    public static final String STATIC_INIT = "<clinit>";
+    /**
+     * フィールドに入れたラムダとメソッド参照（Runnable task = () -> ...;）を表すメソッドの名前の頭。後ろにフィールドの名前を付ける。
+     * そのフィールドのメソッドを呼ぶ（task.run()）と、このメソッドを呼ぶものとする
+     */
+    public static final String FIELD_LAMBDA = "<lambda>";
+
+    /** enum の定数に書いたメソッド。enum の型の変数からの呼び出しで、定数ごとにどれかが動く */
+    private final Set<Integer> constantBodyMethods = new HashSet<>();
 
     /** 入口（ここから処理が始まるメソッド）の種類 */
     public enum EntryKind {
-        HTTP("API"), SCHEDULED("定期実行"), LISTENER("イベント"), MAIN("main"), TEST("テスト");
+        HTTP("API"), SCHEDULED("定期実行"), BATCH("バッチ"), LISTENER("イベント"), STARTUP("起動時"), MAIN("main"),
+        TEST("テスト");
 
         private final String label;
 
@@ -97,18 +109,26 @@ public final class CallGraph {
      * @param params     引数の数
      * @param varargs    最後の引数が可変長か
      * @param line       宣言の最初の行（アノテーションを含む）
+     * @param privateMethod private を付けたメソッドかコンストラクターか。同じクラスの中からしか呼べない
      */
     public record Method(int id, String type, String simpleType, String name, int params, boolean varargs,
-                         Path file, String relativePath, int line, int endLine, Entry entry) {
+                         Path file, String relativePath, int line, int endLine, Entry entry, boolean privateMethod) {
 
         /** 「クラス.メソッド」の形の名前 */
         public String displayName() {
+            if (name.equals(STATIC_INIT)) {
+                return simpleType + "（static の初期化）";
+            }
+            if (name.startsWith(FIELD_LAMBDA)) {
+                return simpleType + "." + name.substring(FIELD_LAMBDA.length()) + "（フィールドのラムダ）";
+            }
             return simpleType + "." + (name.equals(CONSTRUCTOR) ? simpleType.substring(simpleType.lastIndexOf('.') + 1)
                     : name);
         }
 
         Method withEntry(Entry e) {
-            return new Method(id, type, simpleType, name, params, varargs, file, relativePath, line, endLine, e);
+            return new Method(id, type, simpleType, name, params, varargs, file, relativePath, line, endLine, e,
+                    privateMethod);
         }
     }
 
@@ -157,7 +177,9 @@ public final class CallGraph {
     }
 
     /** import とパッケージ。型の名前を解決するのに使う */
-    private record FileContext(String pkg, List<String> singles, List<String> stars, Map<String, String> local) {
+    /** statics は import static の名前（w.s.Core.util、w.s.Core.* は w.s.Core.*） */
+    private record FileContext(String pkg, List<String> singles, List<String> stars, Map<String, String> local,
+                               List<String> statics) {
     }
 
     /** @GetMapping などのアノテーションの中身。パスの先頭は、クラスの @RequestMapping で決まる */
@@ -201,6 +223,15 @@ public final class CallGraph {
         String superClassName;
         String superClass;
         final List<String> superNames = new ArrayList<>();
+        /** 型変数の名前（class Base&lt;S&gt; の S） */
+        final List<String> typeParams = new ArrayList<>();
+        /** 型変数の名前から、extends に書いた上限の型の名前（class Base&lt;S extends Svc&gt; の Svc） */
+        final Map<String, String> typeParamBounds = new HashMap<>();
+        /** extends や implements に書いた型の名前から、そこに書いた型引数の型の名前（Base&lt;UserService&gt; の UserService） */
+        final Map<String, List<String>> superArgNames = new HashMap<>();
+        boolean record;
+        /** enum の定数の名前（Kind.X.go() の X） */
+        final Set<String> enumConstants = new HashSet<>();
         final Map<String, String> fieldNames = new HashMap<>();
         final List<String> supers = new ArrayList<>();
         final Map<String, String> fields = new HashMap<>();
@@ -218,7 +249,8 @@ public final class CallGraph {
 
     /** 呼び出し先の型の決め方 */
     /** 呼び出し先の型の決め方。RETURN は、ほかのメソッドの戻り値（getService().find() の getService()）の型 */
-    private enum Receiver { SELF, SUPER, TYPE, FIELD, RETURN }
+    /** MEMBER は、ほかのオブジェクトのフィールド（holder.service）。name がフィールドの名前、inner がそのオブジェクトの式 */
+    private enum Receiver { SELF, SUPER, TYPE, FIELD, RETURN, MEMBER }
 
     private record RawCall(int from, int line, Receiver kind, String name, FileContext ctx, String owner,
                            String method, int args, boolean exact, String field, Recv receiver) {
@@ -227,6 +259,8 @@ public final class CallGraph {
     private static final Pattern TYPE_DECL = Pattern.compile("\\b(?:class|interface|enum|record)\\s+([A-Za-z_$][\\w$]*)");
     private static final Set<String> HTTP_MAPPINGS = Set.of(
             "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping");
+    /** JAX-RS（javax.ws.rs と jakarta.ws.rs）の HTTP メソッドのアノテーション */
+    private static final Set<String> JAX_RS_VERBS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
     private static final Set<String> LISTENERS = Set.of("EventListener", "TransactionalEventListener",
             "KafkaListener", "JmsListener", "RabbitListener", "SqsListener", "StreamListener", "MessageMapping");
     private static final Set<String> TESTS = Set.of(
@@ -258,6 +292,10 @@ public final class CallGraph {
     private final Map<String, TypeInfo> types = new HashMap<>();
     private final Map<String, List<String>> subtypes = new HashMap<>();
     private final Map<String, List<Call>> callsByName = new HashMap<>();
+    /** 読んでいるファイルのクラスの、ラムダかメソッド参照を入れたフィールドの名前 */
+    private final Set<String> lambdaFieldNames = new HashSet<>();
+    /** 読んでいるファイルの、フィールドの初期値からラムダを入れたフィールドへの呼び出し */
+    private final List<Call> lambdaInitCalls = new ArrayList<>();
     private final Map<Path, List<Method>> methodsByFile = new HashMap<>();
     private final Map<Integer, HttpMapping> httpMappings = new HashMap<>();
     private final Map<Integer, List<CallSite>> callersCache = new ConcurrentHashMap<>();
@@ -328,9 +366,12 @@ public final class CallGraph {
         String pkg = unit.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
         List<String> singles = new ArrayList<>();
         List<String> stars = new ArrayList<>();
+        List<String> statics = new ArrayList<>();
         for (ImportDeclaration imp : unit.getImports()) {
             if (!imp.isStatic()) {
                 (imp.isAsterisk() ? stars : singles).add(imp.getNameAsString());
+            } else {
+                statics.add(imp.getNameAsString() + (imp.isAsterisk() ? ".*" : ""));
             }
         }
         Map<String, String> local = new HashMap<>();
@@ -342,9 +383,12 @@ public final class CallGraph {
                 declared.add(t);
             }
         }
-        FileContext ctx = new FileContext(pkg, List.copyOf(singles), List.copyOf(stars), Map.copyOf(local));
+        FileContext ctx = new FileContext(pkg, List.copyOf(singles), List.copyOf(stars), Map.copyOf(local),
+                List.copyOf(statics));
         String relative = sources.relative(file);
         Map<Node, Integer> ids = new IdentityHashMap<>();
+        lambdaFieldNames.clear();
+        lambdaInitCalls.clear();
         for (TypeDeclaration<?> t : declared) {
             String fqn = t.getFullyQualifiedName().get();
             String simple = pkg.isEmpty() ? fqn : fqn.substring(pkg.length() + 1);
@@ -360,10 +404,21 @@ public final class CallGraph {
                     info.superClassName = c.getExtendedTypes(0).getNameWithScope();
                 }
                 c.getImplementedTypes().forEach(x -> info.superNames.add(x.getNameWithScope()));
+                c.getTypeParameters().forEach(tp -> {
+                    info.typeParams.add(tp.getNameAsString());
+                    tp.getTypeBound().getFirst().ifPresent(b -> info.typeParamBounds.put(tp.getNameAsString(),
+                            Declarations.typeName(b)));
+                });
+                for (ClassOrInterfaceType x : concatTypes(c.getExtendedTypes(), c.getImplementedTypes())) {
+                    x.getTypeArguments().ifPresent(args -> info.superArgNames.putIfAbsent(x.getNameWithScope(),
+                            args.stream().map(Declarations::typeName).toList()));
+                }
             } else if (t instanceof EnumDeclaration e) {
                 e.getImplementedTypes().forEach(x -> info.superNames.add(x.getNameWithScope()));
+                e.getEntries().forEach(c -> info.enumConstants.add(c.getNameAsString()));
             } else if (t instanceof RecordDeclaration r) {
                 r.getImplementedTypes().forEach(x -> info.superNames.add(x.getNameWithScope()));
+                info.record = true;
             }
             Declarations.fields(t, true).forEach(info.fieldNames::putIfAbsent);
             info.prefixes = classPaths(t);
@@ -388,6 +443,8 @@ public final class CallGraph {
             boolean applicationListener = info.superNames.stream()
                     .anyMatch(n -> n.equals("ApplicationListener") || n.endsWith(".ApplicationListener"));
             boolean servlet = info.superNames.stream().anyMatch(n -> n.endsWith("HttpServlet"));
+            Set<String> supers = new HashSet<>();
+            info.superNames.forEach(n -> supers.add(n.substring(n.lastIndexOf('.') + 1)));
             for (BodyDeclaration<?> member : t.getMembers()) {
                 if (!(member instanceof CallableDeclaration<?> cd)) {
                     continue;
@@ -397,8 +454,9 @@ public final class CallGraph {
                 boolean varargs = params > 0 && cd.getParameter(params - 1).isVarArgs();
                 int line = cd.getBegin().map(p -> p.line).orElse(0);
                 int end = cd.getEnd().map(p -> p.line).orElse(line);
-                Entry entry = info.feign ? null : entry(cd, servlet);
-                Method m = new Method(methods.size(), fqn, simple, name, params, varargs, file, relative, line, end, entry);
+                Entry entry = info.feign ? null : entry(cd, servlet, supers);
+                Method m = new Method(methods.size(), fqn, simple, name, params, varargs, file, relative, line, end, entry,
+                        cd.isPrivate());
                 methods.add(m);
                 HttpMapping mapping = info.feign ? null : httpMapping(cd);
                 if (mapping != null) {
@@ -421,6 +479,7 @@ public final class CallGraph {
                 info.methods.computeIfAbsent(name, k -> new ArrayList<>()).add(m.id());
                 methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(m);
             }
+            addHiddenBodies(t, info, fqn, simple, file, relative, ids);
         }
         Declarations declarations = new Declarations(true);
         for (MethodCallExpr call : unit.findAll(MethodCallExpr.class)) {
@@ -445,6 +504,10 @@ public final class CallGraph {
                         create.getArguments().size());
             }
         }
+        if (!lambdaFieldNames.isEmpty()) {
+            addLambdaFieldReferences(unit, ids, declarations);
+        }
+        lambdaInitCalls.clear();
         // this(...) と super(...)。this(...) は同じクラスのコンストラクターだけを呼ぶ
         for (ExplicitConstructorInvocationStmt call : unit.findAll(ExplicitConstructorInvocationStmt.class)) {
             Integer from = owner(call, ids);
@@ -737,6 +800,54 @@ public final class CallGraph {
         return Character.toLowerCase(name.charAt(0)) + name.substring(1);
     }
 
+    /**
+     * ラムダを入れたフィールドを書いたところ（task.run()、executor.submit(task)、return task;）から、そのラムダを呼ぶものとする。
+     * ラムダを書いたメソッドの中で呼ぶものとする、メソッドの中のラムダと同じ扱い。自分か外側のクラスのフィールドだけを見る
+     */
+    private void addLambdaFieldReferences(CompilationUnit unit, Map<Node, Integer> ids, Declarations declarations) {
+        List<Expression> refs = new ArrayList<>();
+        for (NameExpr n : unit.findAll(NameExpr.class)) {
+            if (lambdaFieldNames.contains(n.getNameAsString())) {
+                refs.add(n);
+            }
+        }
+        for (FieldAccessExpr f : unit.findAll(FieldAccessExpr.class)) {
+            if (f.getScope() instanceof ThisExpr && lambdaFieldNames.contains(f.getNameAsString())) {
+                refs.add(f);
+            }
+        }
+        Set<String> referenced = new HashSet<>();
+        for (Expression ref : refs) {
+            String field = ref instanceof NameExpr n ? n.getNameAsString() : ((FieldAccessExpr) ref).getNameAsString();
+            if (ref.getParentNode().orElse(null) instanceof com.github.javaparser.ast.expr.AssignExpr a
+                    && a.getTarget() == ref) {
+                continue;
+            }
+            Declarations.Found found = declarations.find(ref, field, ref instanceof FieldAccessExpr);
+            Integer from = owner(ref, ids);
+            if (found == null || !found.field() || from == null) {
+                continue;
+            }
+            String name = FIELD_LAMBDA + field;
+            for (String t = methods.get(from).type(); t != null; t = enclosingType(t)) {
+                TypeInfo info = types.get(t);
+                if (info != null && info.methods.containsKey(name)) {
+                    referenced.add(t + "#" + name);
+                    if (!info.methods.get(name).contains(from)) {
+                        callsByName.computeIfAbsent(name, k -> new ArrayList<>()).add(new Call(from,
+                                ref.getBegin().map(p -> p.line).orElse(0), t, name, -1, true, null, null, -1));
+                    }
+                    break;
+                }
+            }
+        }
+        for (Call c : lambdaInitCalls) {
+            if (!referenced.contains(c.target() + "#" + c.name())) {
+                callsByName.computeIfAbsent(c.name(), k -> new ArrayList<>()).add(c);
+            }
+        }
+    }
+
     private static Recv receiverOrNull(Expression scope, Node call, Declarations declarations) {
         try {
             return receiver(scope, call, declarations);
@@ -755,10 +866,11 @@ public final class CallGraph {
         int line = call.getBegin().map(p -> p.line).orElse(0);
         // 戻り値をつないだ呼び出しは、いちばん左の型で決める（sb.append(a).append(b) の StringBuilder など）
         Recv base = receiver;
-        while (base.kind() == Receiver.RETURN) {
+        while (base.kind() == Receiver.RETURN || base.kind() == Receiver.MEMBER) {
             base = base.inner();
         }
-        if (base.kind() == Receiver.TYPE && !mentionsProjectType(base.name(), projectNames)) {
+        if (base.kind() == Receiver.TYPE && !mentionsProjectType(base.name(), projectNames)
+                && !isClassTypeVar(owner, base.name())) {
             return;
         }
         // super.m() と、コンストラクターの呼び出しは、子クラスで上書きしたメソッドを呼ばない
@@ -767,20 +879,118 @@ public final class CallGraph {
                 receiver.field(), receiver));
     }
 
-    /** 呼び出しを書いたメソッド。無名クラスやラムダの中の呼び出しは、それを書いた名前のあるクラスのメソッドにする */
-    private static Integer owner(Node call, Map<Node, Integer> ids) {
-        Node n = call;
-        while (true) {
-            Optional<CallableDeclaration> cd = n.findAncestor(CallableDeclaration.class);
-            if (cd.isEmpty()) {
-                return null;
+    /**
+     * メソッドの宣言の外で動くコードを、メソッドとして加える。
+     *
+     * <ul>
+     *   <li>フィールドの初期値と初期化ブロック。static でなければ、new するたびに動くので、どのコンストラクターからも
+     *       呼ぶものとする（引数の数を問わないコンストラクターにする）。static なら呼び出し元の無いメソッドにする</li>
+     *   <li>レコードのコンパクトコンストラクター</li>
+     *   <li>enum の定数に書いたメソッド（X { int go() { ... } }）。enum のメソッドとして加える</li>
+     * </ul>
+     */
+    private void addHiddenBodies(TypeDeclaration<?> t, TypeInfo info, String fqn, String simple, Path file,
+                                 String relative, Map<Node, Integer> ids) {
+        List<Node> bodies = new ArrayList<>();
+        for (BodyDeclaration<?> member : t.getMembers()) {
+            if (member instanceof FieldDeclaration f && f.getVariables().stream().anyMatch(v -> v.getInitializer()
+                    .map(e -> !e.findAll(MethodCallExpr.class).isEmpty() || !e.findAll(ObjectCreationExpr.class).isEmpty()
+                            || !e.findAll(MethodReferenceExpr.class).isEmpty())
+                    .orElse(false))) {
+                bodies.add(f);
+            } else if (member instanceof com.github.javaparser.ast.body.InitializerDeclaration
+                    || member instanceof com.github.javaparser.ast.body.CompactConstructorDeclaration) {
+                bodies.add(member);
             }
-            Integer id = ids.get(cd.get());
+        }
+        for (Node body : bodies) {
+            boolean isStatic = body instanceof FieldDeclaration f ? f.isStatic()
+                    : body instanceof com.github.javaparser.ast.body.InitializerDeclaration i && i.isStatic();
+            String name = isStatic ? STATIC_INIT : CONSTRUCTOR;
+            int params = body instanceof com.github.javaparser.ast.body.CompactConstructorDeclaration
+                    && t instanceof RecordDeclaration r ? r.getParameters().size() : 1;
+            boolean any = !isStatic && !(body instanceof com.github.javaparser.ast.body.CompactConstructorDeclaration);
+            int line = body.getBegin().map(p -> p.line).orElse(0);
+            int end = body.getEnd().map(p -> p.line).orElse(line);
+            Method m = new Method(methods.size(), fqn, simple, name, params, any, file, relative, line, end, null, false);
+            methods.add(m);
+            ids.put(body, m.id());
+            info.methods.computeIfAbsent(name, k -> new ArrayList<>()).add(m.id());
+            methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(m);
+        }
+        // フィールドに入れたラムダとメソッド参照。中の呼び出しはフィールドを呼んだときに動く
+        for (FieldDeclaration f : t.getFields()) {
+            for (VariableDeclarator v : f.getVariables()) {
+                Expression init = v.getInitializer().orElse(null);
+                while (init instanceof EnclosedExpr || init instanceof com.github.javaparser.ast.expr.CastExpr) {
+                    init = init instanceof EnclosedExpr en ? en.getInner()
+                            : ((com.github.javaparser.ast.expr.CastExpr) init).getExpression();
+                }
+                if (!(init instanceof LambdaExpr) && !(init instanceof MethodReferenceExpr)) {
+                    continue;
+                }
+                String name = FIELD_LAMBDA + v.getNameAsString();
+                int line = v.getBegin().map(p -> p.line).orElse(0);
+                int end = v.getEnd().map(p -> p.line).orElse(line);
+                Method m = new Method(methods.size(), fqn, simple, name, 0, true, file, relative, line, end, null, false);
+                methods.add(m);
+                ids.put(v, m.id());
+                info.methods.computeIfAbsent(name, k -> new ArrayList<>()).add(m.id());
+                methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(m);
+                lambdaFieldNames.add(v.getNameAsString());
+                // 同じファイルの中でフィールドを書いたところが無ければ、ほかのクラスで動くものとして、フィールドの
+                // 初期値（コンストラクターか static の初期化）から呼ぶものとする（addLambdaFieldReferences）
+                Integer initBody = ids.get(f);
+                if (initBody != null) {
+                    lambdaInitCalls.add(new Call(initBody, line, fqn, name, -1, true, null, null, -1));
+                }
+            }
+        }
+        if (t instanceof EnumDeclaration e) {
+            for (EnumConstantDeclaration c : e.getEntries()) {
+                for (BodyDeclaration<?> member : c.getClassBody()) {
+                    if (!(member instanceof MethodDeclaration md)) {
+                        continue;
+                    }
+                    int params = md.getParameters().size();
+                    boolean varargs = params > 0 && md.getParameter(params - 1).isVarArgs();
+                    int line = md.getBegin().map(p -> p.line).orElse(0);
+                    int end = md.getEnd().map(p -> p.line).orElse(line);
+                    Method m = new Method(methods.size(), fqn, simple, md.getNameAsString(), params, varargs, file,
+                            relative, line, end, null, md.isPrivate());
+                    methods.add(m);
+                    ids.put(md, m.id());
+                    constantBodyMethods.add(m.id());
+                    info.methods.computeIfAbsent(md.getNameAsString(), k -> new ArrayList<>()).add(m.id());
+                    methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(m);
+                }
+            }
+        }
+    }
+
+    /**
+     * 呼び出しを書いたメソッド。無名クラスやラムダの中の呼び出しは、それを書いた名前のあるクラスのメソッドにする。
+     * フィールドの初期値や初期化ブロックの中の呼び出しは、{@link #addHiddenBodies} で加えたメソッドにする
+     */
+    private static Integer owner(Node call, Map<Node, Integer> ids) {
+        for (Node n = call.getParentNode().orElse(null); n != null; n = n.getParentNode().orElse(null)) {
+            Integer id = ids.get(n);
             if (id != null) {
                 return id;
             }
-            n = cd.get();
         }
+        return null;
+    }
+
+    /** name が type か、type を囲むクラスの型変数（class Base&lt;S&gt; の S）か */
+    private boolean isClassTypeVar(String type, String name) {
+        for (String t = type; t != null; t = enclosingType(t)) {
+            TypeInfo info = types.get(t);
+            if (info != null && info.typeParams.contains(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean mentionsProjectType(String name, Set<String> projectNames) {
@@ -790,6 +1000,26 @@ public final class CallGraph {
             }
         }
         return false;
+    }
+
+    /**
+     * メソッドの型変数（&lt;S extends Svc&gt; void f(S s) の S）なら、その上限の型の名前。上限が無ければ空文字
+     * （型が分からない）。メソッドの型変数でなければ type のまま返す
+     */
+    private static String methodTypeVarBound(Node at, String type) {
+        if (type.isEmpty() || !Character.isUpperCase(type.charAt(0)) || type.contains(".") || type.contains("<")) {
+            return type;
+        }
+        for (Node n = at; n != null && !(n instanceof TypeDeclaration<?>); n = n.getParentNode().orElse(null)) {
+            if (n instanceof CallableDeclaration<?> c) {
+                for (com.github.javaparser.ast.type.TypeParameter tp : c.getTypeParameters()) {
+                    if (tp.getNameAsString().equals(type)) {
+                        return tp.getTypeBound().isEmpty() ? "" : Declarations.typeName(tp.getTypeBound().get(0));
+                    }
+                }
+            }
+        }
+        return type;
     }
 
     /** 呼び出しの左側の式から、呼び出し先の型の決め方と名前を返す。分からなければ null。 */
@@ -806,6 +1036,14 @@ public final class CallGraph {
         if (scope instanceof EnclosedExpr e) {
             return receiver(e.getInner(), at, declarations);
         }
+        if (scope instanceof com.github.javaparser.ast.expr.ConditionalExpr c) {
+            Recv then = receiver(c.getThenExpr(), at, declarations);
+            return then != null ? then : receiver(c.getElseExpr(), at, declarations);
+        }
+        if (scope instanceof com.github.javaparser.ast.expr.ArrayAccessExpr a) {
+            String element = declarations.arrayElementTypeName(a);
+            return element == null || element.isEmpty() ? null : new Recv(Receiver.TYPE, element, null);
+        }
         String name = null;
         if (scope instanceof NameExpr n) {
             name = n.getNameAsString();
@@ -815,7 +1053,7 @@ public final class CallGraph {
         if (name != null) {
             Declarations.Found found = declarations.find(at, name, false);
             if (found != null) {
-                String declared = found.type();
+                String declared = methodTypeVarBound(at, found.type());
                 String field = found.field() ? name : null;
                 return declared.isEmpty() ? null : declared.equals(Declarations.VAR_UNKNOWN)
                         ? new Recv(Receiver.FIELD, name, field) : new Recv(Receiver.TYPE, declared, field);
@@ -836,14 +1074,25 @@ public final class CallGraph {
             // com.example.Util.format() や Outer.Inner.run() のようなクラスの名前
             String text = f.toString();
             String last = f.getNameAsString();
-            return text.matches("[\\w$.]+") && Character.isUpperCase(last.charAt(0))
-                    ? new Recv(Receiver.TYPE, text, null) : null;
+            if (text.matches("[\\w$.]+") && Character.isUpperCase(last.charAt(0)) && !last.matches("[A-Z0-9_]+")) {
+                return new Recv(Receiver.TYPE, text, null);
+            }
+            // ほかのオブジェクトのフィールド（holder.service）と、ほかのクラスの static の定数（Holder.SERVICE）
+            Recv inner = receiver(f.getScope(), at, declarations);
+            return inner == null ? null : new Recv(Receiver.MEMBER, last, null, inner, 0);
         }
         if (scope instanceof TypeExpr t) {
             String type = Declarations.typeName(t.getType());
             return type.isEmpty() ? null : new Recv(Receiver.TYPE, type, null);
         }
         String value = Declarations.typeOfValue(scope);
+        if (value == null && scope instanceof MethodCallExpr mc) {
+            // List<UserService> services の services.get(0)
+            String element = declarations.elementTypeName(mc);
+            if (element != null && !element.isEmpty()) {
+                return new Recv(Receiver.TYPE, element, null);
+            }
+        }
         if (value == null && scope instanceof MethodCallExpr mc) {
             // getService().find() や UserDao.getInstance().find()。呼び出しの木を作るときに、メソッドの戻り値の型で決める
             Recv inner = receiver(mc.getScope().orElse(null), at, declarations);
@@ -853,10 +1102,17 @@ public final class CallGraph {
     }
     // ---- 入口 ----
 
-    /** クラスに付けた @RequestMapping のパス。付けていなければ null */
+    private static List<ClassOrInterfaceType> concatTypes(List<ClassOrInterfaceType> a, List<ClassOrInterfaceType> b) {
+        List<ClassOrInterfaceType> out = new ArrayList<>(a);
+        out.addAll(b);
+        return out;
+    }
+
+    /** クラスに付けた @RequestMapping か JAX-RS の @Path のパス。付けていなければ null */
     private static List<String> classPaths(TypeDeclaration<?> t) {
         for (AnnotationExpr a : t.getAnnotations()) {
-            if (a.getName().getIdentifier().equals("RequestMapping")) {
+            String n = a.getName().getIdentifier();
+            if (n.equals("RequestMapping") || n.equals("Path")) {
                 List<String> paths = annotationPaths(a);
                 return paths.isEmpty() ? List.of("") : paths;
             }
@@ -878,14 +1134,23 @@ public final class CallGraph {
                 List<String> paths = annotationPaths(a);
                 return new HttpMapping(verb, paths.isEmpty() ? List.of("") : paths);
             }
+            // JAX-RS の @GET は値を持たない。Retrofit のクライアントの @GET("users") は値を持つので、入口にしない
+            if (JAX_RS_VERBS.contains(n) && a.isMarkerAnnotationExpr()) {
+                List<String> paths = cd.getAnnotations().stream().filter(p -> p.getName().getIdentifier().equals("Path"))
+                        .findFirst().map(CallGraph::annotationPaths).orElse(List.of());
+                return new HttpMapping(n, paths.isEmpty() ? List.of("") : paths);
+            }
         }
         return null;
     }
 
     /** API 以外の入口。API の入口は、クラスの継承をたどってから決める（{@link #resolveEntries()}） */
-    private static Entry entry(CallableDeclaration<?> cd, boolean servlet) {
+    private static Entry entry(CallableDeclaration<?> cd, boolean servlet, Set<String> supers) {
         for (AnnotationExpr a : cd.getAnnotations()) {
             String n = a.getName().getIdentifier();
+            if (n.equals("PostConstruct")) {
+                return new Entry(EntryKind.STARTUP, "@PostConstruct");
+            }
             if (n.equals("Scheduled")) {
                 return new Entry(EntryKind.SCHEDULED, shorten(a.toString()));
             }
@@ -905,6 +1170,44 @@ public final class CallGraph {
             if (servlet && verb != null && m.getParameters().size() == 2) {
                 return new Entry(EntryKind.HTTP, (verb.isEmpty() ? "" : verb + " ") + "（サーブレット）");
             }
+            Entry framework = frameworkEntry(m, supers);
+            if (framework != null) {
+                return framework;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * フレームワークが呼び出すメソッド。Spring Boot の起動時の処理、Quartz のジョブ、Spring Batch のステップ。
+     * 実装したインターフェースの名前か、引数の型で見分ける
+     */
+    private static Entry frameworkEntry(MethodDeclaration m, Set<String> supers) {
+        String name = m.getNameAsString();
+        List<String> params = m.getParameters().stream().map(p -> Declarations.typeName(p.getType())).toList();
+        if (name.equals("run") && params.size() == 1) {
+            if (supers.contains("CommandLineRunner")) {
+                return new Entry(EntryKind.STARTUP, "CommandLineRunner");
+            }
+            if (supers.contains("ApplicationRunner") || params.get(0).endsWith("ApplicationArguments")) {
+                return new Entry(EntryKind.STARTUP, "ApplicationRunner");
+            }
+        }
+        if (name.equals("afterPropertiesSet") && params.isEmpty() && supers.contains("InitializingBean")) {
+            return new Entry(EntryKind.STARTUP, "InitializingBean");
+        }
+        if ((name.equals("execute") || name.equals("executeInternal")) && params.size() == 1
+                && params.get(0).endsWith("JobExecutionContext")) {
+            return new Entry(EntryKind.SCHEDULED, "Quartz のジョブ");
+        }
+        if (name.equals("execute") && params.size() == 2 && params.get(0).endsWith("StepContribution")) {
+            return new Entry(EntryKind.BATCH, "Tasklet");
+        }
+        if (params.size() == 1 && (name.equals("process") && supers.contains("ItemProcessor")
+                || name.equals("write") && supers.contains("ItemWriter"))
+                || params.isEmpty() && name.equals("read") && supers.contains("ItemReader")) {
+            return new Entry(EntryKind.BATCH, name.equals("read") ? "ItemReader" : name.equals("process") ? "ItemProcessor"
+                    : "ItemWriter");
         }
         return null;
     }
@@ -1026,6 +1329,11 @@ public final class CallGraph {
         }
         for (RawCall r : raw) {
             List<String> targets = targetsOf(r.receiver(), r.owner(), r.ctx(), 0);
+            if (r.receiver().kind() == Receiver.SELF && targets.stream().noneMatch(t -> declaresMethod(t, r.method()))) {
+                // import static したメソッド（util(core)）。Java と同じく、自分と外側のクラスに同じ名前のメソッドが無いときだけ
+                targets = new ArrayList<>(targets);
+                targets.addAll(staticImportTypes(r.ctx(), r.method()));
+            }
             String field = r.field() != null && injectable(r.owner(), r.field()) ? r.field() : null;
             String qualifier = field == null ? null : fieldValue(r.owner(), field, info -> info.fieldQualifiers);
             // Bean を名前で選ぶときの名前。コンストラクターで受け取るフィールドは、引数の名前
@@ -1121,6 +1429,43 @@ public final class CallGraph {
         }
     }
 
+    /** 型か親の型に、その名前のメソッドがあれば true */
+    private boolean declaresMethod(String type, String name) {
+        Deque<String> queue = new ArrayDeque<>(List.of(type));
+        Set<String> seen = new HashSet<>();
+        while (!queue.isEmpty()) {
+            String t = queue.poll();
+            TypeInfo info = types.get(t);
+            if (info == null || !seen.add(t)) {
+                continue;
+            }
+            if (info.methods.containsKey(name)) {
+                return true;
+            }
+            queue.addAll(info.supers);
+        }
+        return false;
+    }
+
+    /** import static w.s.Core.util か import static w.s.Core.* で、その名前のメソッドを持つクラス */
+    private List<String> staticImportTypes(FileContext ctx, String name) {
+        List<String> out = new ArrayList<>();
+        for (String imp : ctx.statics()) {
+            String type;
+            if (imp.endsWith(".*")) {
+                type = imp.substring(0, imp.length() - 2);
+            } else if (imp.endsWith("." + name)) {
+                type = imp.substring(0, imp.length() - name.length() - 1);
+            } else {
+                continue;
+            }
+            if (types.containsKey(type) && declaresMethod(type, name) && !out.contains(type)) {
+                out.add(type);
+            }
+        }
+        return out;
+    }
+
     /** 呼び出しの左側から決めた、呼び出し先の型。depth は、戻り値をつないだ呼び出しをさかのぼった数 */
     private List<String> targetsOf(Recv recv, String owner, FileContext ctx, int depth) {
         List<String> targets = new ArrayList<>();
@@ -1136,26 +1481,60 @@ public final class CallGraph {
                 String t = resolveType(recv.name(), ctx);
                 if (t != null) {
                     targets.add(t);
+                } else {
+                    // クラスの型変数（class Base<S extends Svc> の S service）は、子クラスが書いた型引数か上限の型にする
+                    for (String o = owner; o != null; o = enclosingType(o)) {
+                        if (types.get(o).typeParams.contains(recv.name())) {
+                            targets.addAll(typeVarBindings(o, o, recv.name()));
+                            break;
+                        }
+                    }
                 }
             }
             case FIELD -> {
                 // 親クラスのフィールドか、入れ子のクラスから使う外側のクラスのフィールド
-                String t = null;
-                for (String o = owner; o != null && t == null; o = enclosingType(o)) {
-                    t = fieldType(o, recv.name(), 0);
+                for (String o = owner; o != null && targets.isEmpty(); o = enclosingType(o)) {
+                    targets.addAll(fieldType(o, recv.name(), 0, o));
                 }
-                if (t == null && !recv.name().isEmpty()) {
+                if (targets.isEmpty() && !recv.name().isEmpty()) {
                     // 親クラスがフォルダの外にあって宣言が見えないときは、userService のような名前から型を推定する
-                    t = resolveType(Character.toUpperCase(recv.name().charAt(0)) + recv.name().substring(1), ctx);
-                }
-                if (t != null) {
-                    targets.add(t);
+                    String t = resolveType(Character.toUpperCase(recv.name().charAt(0)) + recv.name().substring(1), ctx);
+                    if (t != null) {
+                        targets.add(t);
+                    }
                 }
             }
             case RETURN -> {
                 if (depth < 5) {
                     for (String t : targetsOf(recv.inner(), owner, ctx, depth + 1)) {
                         targets.addAll(returnTypes(t, recv.name(), recv.args()));
+                    }
+                }
+            }
+            case MEMBER -> {
+                if (depth < 5) {
+                    for (String t : targetsOf(recv.inner(), owner, ctx, depth + 1)) {
+                        for (String f : fieldType(t, recv.name(), 0, t)) {
+                            if (!targets.contains(f)) {
+                                targets.add(f);
+                            }
+                        }
+                    }
+                    // enum の定数（Kind.X）は、その enum の型
+                    if (targets.isEmpty()) {
+                        for (String t : targetsOf(recv.inner(), owner, ctx, depth + 1)) {
+                            TypeInfo info = types.get(t);
+                            if (info != null && info.enumConstants.contains(recv.name()) && !targets.contains(t)) {
+                                targets.add(t);
+                            }
+                        }
+                    }
+                    // 大文字だけの名前は、入れ子のクラス（Outer.DTO）かもしれない
+                    if (targets.isEmpty() && recv.inner().kind() == Receiver.TYPE) {
+                        String nested = resolveType(recv.inner().name() + "." + recv.name(), ctx);
+                        if (nested != null) {
+                            targets.add(nested);
+                        }
                     }
                 }
             }
@@ -1180,10 +1559,25 @@ public final class CallGraph {
                 String rt = returnTypeNames.get(id);
                 if (rt != null && arityMatches(methods.get(id), args)) {
                     found = true;
-                    String resolved = resolveType(rt, info.ctx);
-                    if (resolved != null && !out.contains(resolved)) {
-                        out.add(resolved);
+                    // 型変数（Base<S> の S getService()）は、type の親クラスに書いた型引数で決める
+                    List<String> resolved = new ArrayList<>();
+                    if (info.typeParams.contains(rt)) {
+                        resolved.addAll(typeVarBindings(type, t, rt));
+                    } else if (resolveType(rt, info.ctx) != null) {
+                        resolved.add(resolveType(rt, info.ctx));
                     }
+                    for (String r : resolved) {
+                        if (!out.contains(r)) {
+                            out.add(r);
+                        }
+                    }
+                }
+            }
+            if (!found && info.record && args == 0 && info.fields.containsKey(name)) {
+                // レコードの成分は、同じ名前のメソッドで取り出す
+                found = true;
+                if (!out.contains(info.fields.get(name))) {
+                    out.add(info.fields.get(name));
                 }
             }
             if (!found) {
@@ -1364,7 +1758,7 @@ public final class CallGraph {
         return (mapping.verb().isEmpty() ? "" : mapping.verb() + " ") + String.join(", ", full);
     }
 
-    /** クラスの @RequestMapping のパス。クラスに無ければ、親クラスやインターフェースのもの。どこにも無ければ [""] */
+    /** クラスの @RequestMapping（JAX-RS では @Path）のパス。クラスに無ければ、親クラスやインターフェースのもの。どこにも無ければ [""] */
     private List<String> classPrefixes(String type) {
         Deque<String> queue = new ArrayDeque<>(List.of(type));
         Set<String> seen = new HashSet<>();
@@ -1412,20 +1806,106 @@ public final class CallGraph {
         return outer != null && types.containsKey(outer) ? outer : null;
     }
 
-    /** 親クラスで宣言したフィールドの型 */
-    private String fieldType(String type, String field, int depth) {
+    /**
+     * 型か親クラスで宣言したフィールドの型。型変数で宣言したフィールド（Base&lt;S&gt; の S service）は、start の型から
+     * たどった親クラスに書いた型引数で決める（{@link #typeVarBindings}）。見つからなければ空
+     */
+    private List<String> fieldType(String type, String field, int depth, String start) {
         TypeInfo info = types.get(type);
         if (info == null || depth > 10) {
-            return null;
+            return List.of();
         }
         String t = info.fields.get(field);
         if (t != null) {
-            return t;
+            return List.of(t);
+        }
+        String declared = info.fieldNames.get(field);
+        if (declared != null && info.typeParams.contains(declared)) {
+            return typeVarBindings(start, type, declared);
         }
         for (String s : info.supers) {
-            t = fieldType(s, field, depth + 1);
-            if (t != null) {
-                return t;
+            List<String> found = fieldType(s, field, depth + 1, start);
+            if (!found.isEmpty()) {
+                return found;
+            }
+        }
+        return List.of();
+    }
+
+    /**
+     * declaring の型変数 typeVar の型。start の型から決まればその型にする。start が declaring 自身や、型引数を
+     * 決めていない途中のクラスのとき（Base のメソッドの中の service.run()）は、start の子クラスが書いた型引数を
+     * すべて集める（ACtl extends Base&lt;ASvc&gt; と BCtl extends Base&lt;BSvc&gt; なら ASvc と BSvc）。
+     * 型引数を書いた子クラスが無ければ、型変数の上限の型（S extends Svc の Svc）にする
+     */
+    private List<String> typeVarBindings(String start, String declaring, String typeVar) {
+        String direct = bindTypeVar(start, declaring, typeVar);
+        if (direct != null) {
+            return List.of(direct);
+        }
+        List<String> out = new ArrayList<>();
+        Deque<String> down = new ArrayDeque<>(subtypes.getOrDefault(start, List.of()));
+        Set<String> seen = new HashSet<>();
+        while (!down.isEmpty() && seen.size() < 500) {
+            String s = down.poll();
+            if (!seen.add(s)) {
+                continue;
+            }
+            String b = bindTypeVar(s, declaring, typeVar);
+            if (b != null) {
+                if (!out.contains(b)) {
+                    out.add(b);
+                }
+            } else {
+                down.addAll(subtypes.getOrDefault(s, List.of()));
+            }
+        }
+        if (out.isEmpty()) {
+            TypeInfo info = types.get(declaring);
+            String upper = info == null ? null : info.typeParamBounds.get(typeVar);
+            String resolved = upper == null ? null : resolveType(upper, info.ctx);
+            if (resolved != null) {
+                out.add(resolved);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * declaring の型変数 typeVar に、start の型から親クラスをたどって書いた型引数。class Ctl extends Base&lt;UserService&gt;
+     * なら、Ctl から見た Base の S は UserService。決まらなければ null
+     */
+    private String bindTypeVar(String start, String declaring, String typeVar) {
+        Deque<Map.Entry<String, Map<String, String>>> queue = new ArrayDeque<>();
+        queue.add(Map.entry(start, Map.of()));
+        Set<String> seen = new HashSet<>();
+        while (!queue.isEmpty()) {
+            Map.Entry<String, Map<String, String>> e = queue.poll();
+            String t = e.getKey();
+            Map<String, String> bound = e.getValue();
+            if (t.equals(declaring)) {
+                return bound.get(typeVar);
+            }
+            TypeInfo info = types.get(t);
+            if (info == null || !seen.add(t) || seen.size() > 20) {
+                continue;
+            }
+            for (String superName : info.superNames) {
+                String s = resolveType(superName, info.ctx);
+                TypeInfo si = s == null ? null : types.get(s);
+                if (si == null) {
+                    continue;
+                }
+                List<String> args = info.superArgNames.getOrDefault(superName, List.of());
+                Map<String, String> next = new HashMap<>();
+                for (int i = 0; i < args.size() && i < si.typeParams.size(); i++) {
+                    String a = args.get(i);
+                    String v = bound.containsKey(a) ? bound.get(a) : a.isEmpty() ? null : resolveType(a, info.ctx);
+                    if (v != null) {
+                        next.put(si.typeParams.get(i), v);
+                    }
+                }
+                queue.add(Map.entry(s, next));
             }
         }
         return null;
@@ -1631,7 +2111,8 @@ public final class CallGraph {
                 Set<Integer> impls = implementations(runtime != null ? runtime : concreteSubtypes(c.target()), m);
                 // 動きうるクラスのどれでも、別のメソッドが動くなら呼ばない（親クラスのメソッドに隠れる default メソッドなど）。
                 // 本体の無いメソッドと、動きうるクラスがフォルダの中に無いときは、この判定をしない
-                if (!impls.isEmpty() && !impls.contains(id) && !abstractMethods.contains(id)) {
+                if (!impls.isEmpty() && !impls.contains(id) && !abstractMethods.contains(id)
+                        && !constantBodyMethods.contains(id)) {
                     continue;
                 }
                 alternatives = impls.size();
@@ -1791,6 +2272,8 @@ public final class CallGraph {
      * 引数の数は見ない。型がフォルダの中に無ければ空。
      */
     public List<CallSite> callsTo(String type, String method) {
+        // 入れ子のインターフェースの namespace は、MyBatis では Outer$InnerMapper（Class#getName の形）になる
+        type = type.replace('$', '.');
         if (!types.containsKey(type)) {
             return List.of();
         }

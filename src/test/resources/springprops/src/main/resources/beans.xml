@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans xmlns="http://www.springframework.org/schema/beans">
+  <bean id="sf" class="org.mybatis.spring.SqlSessionFactoryBean">
+    <property name="configurationProperties">
+      <props><prop key="x">props_x</prop></props>
+    </property>
+  </bean>
+  <bean id="sf2" class="org.mybatis.spring.SqlSessionFactoryBean">
+    <property name="configurationProperties">
+      <value>
+        v=value_v
+      </value>
+    </property>
+  </bean>
+</beans>

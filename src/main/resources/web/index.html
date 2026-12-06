@@ -21,7 +21,7 @@
   </form>
   <div class="top-actions">
     <button type="button" id="warnings-btn" class="ghost warn" hidden data-tip="読み込んだときに見つかった、解析できなかったファイルや、MyBatis で実行するとエラーになる書き方の一覧を表示します。">警告 <span id="warnings-count"></span></button>
-    <button type="button" id="layout-btn" class="ghost" data-tip="SQL の一覧と詳細（SQL とソースのタブ）を、左右に並べるか、上下に並べるかを切り替えます。">上下に並べる</button>
+    <button type="button" id="layout-btn" class="ghost" data-tip="SQL の一覧と詳細（右の欄のタブ）を、左右に並べるか、上下に並べるかを切り替えます。">上下に並べる</button>
     <button type="button" id="settings-btn" class="ghost" data-tip="「ファイルを開く」で使うエディタのコマンドを指定します。">設定</button>
     <button type="button" id="quit-btn" class="ghost" data-tip="このアプリを終了します。">終了</button>
   </div>
@@ -177,8 +177,10 @@
   <section class="detail" id="detail-pane">
     <div class="view-tabs pane-tabs" id="pane-tabs" role="tablist">
       <button type="button" role="tab" data-pane="sql" aria-selected="true" data-tip="一覧で選んだ文の SQL と、文が使うテーブルや列、呼び出し元を表示します。">SQL</button>
-      <button type="button" role="tab" data-pane="source" id="source-tab" aria-selected="false" disabled data-tip="呼び出し元や影響範囲のメソッドを押すと、そのファイルをここに表示します。">ソース</button>
-      <button type="button" id="viewer-toggle" class="small viewer-toggle" data-tip="詳細の欄（SQL とソースのタブ）を、画面の手前に大きく表示します。閉じるときは「閉じる」か Esc を押します。">大きく表示</button>
+      <button type="button" role="tab" data-pane="flow" id="flow-tab" aria-selected="false" disabled data-tip="一覧で選んだ文を呼び出しているメソッドのコードを、呼び出し元をさかのぼりながら、上から順に並べます。">呼び出しの流れ</button>
+      <span class="pane-sep" aria-hidden="true"></span>
+      <button type="button" role="tab" data-pane="source" id="source-tab" aria-selected="false" disabled data-tip="押したメソッドや呼び出し元のファイルを表示します。一覧で選ぶ文を変えても、表示するファイルは変わりません。"><span class="source-tab-label">ソース</span><span id="source-tab-name" class="source-tab-name mono"></span></button>
+      <button type="button" id="viewer-toggle" class="small viewer-toggle" data-tip="詳細の欄（右の欄のタブ）を、画面の手前に大きく表示します。閉じるときは「閉じる」か Esc を押します。">大きく表示</button>
     </div>
     <div id="sql-pane" class="pane-body">
     <div id="detail-empty" class="empty">一覧で文を選ぶと、展開した SQL をここに表示します。</div>
@@ -222,6 +224,9 @@
       </div>
       <div id="code" class="code" tabindex="0"></div>
     </div>
+    </div>
+    <div id="flow-pane" class="pane-body" hidden>
+      <div id="flow-body" class="flow-body" tabindex="0"></div>
     </div>
     <div id="source-pane" class="pane-body" hidden>
       <div class="source-toolbar">
@@ -291,6 +296,8 @@
       <button type="button" class="small" data-preset='sakura.exe -Y={line} "{file}"'>サクラエディタ</button>
       <button type="button" class="small" data-preset="">関連付け（空欄）</button>
     </div>
+    <label class="check field-check"><input type="checkbox" id="trace-variables">SQL に残った <code>${...}</code> の値を、呼び出し元からたどる</label>
+    <p class="note">mapper のメソッドの呼び出し元が渡している値を調べて、文の一覧と詳細の欄に表示します。引数をそのまま渡している呼び出し元は、影響範囲と同じ呼び出しの木を作ってさかのぼります。この木はすべての Java のソースを解析して作るので、大きなプロジェクトでは時間とメモリを使います。変えた設定は次に読み込んだときから使います。</p>
     <div class="dialog-actions">
       <button type="button" data-close>キャンセル</button>
       <button type="submit" class="primary" id="settings-save">保存</button>
@@ -351,16 +358,16 @@
       <span class="b-set-label">操作</span>
       <label class="check"><input type="radio" value="table" checked>どれでも</label>
       <label class="check" title="テーブルを読む文。UPDATE の副問い合わせや INSERT … SELECT で読む文も含む"><input type="radio" value="select">SELECT</label>
-      <label class="check" title="テーブルに行を作る文。MERGE も含む"><input type="radio" value="insert">INSERT</label>
-      <label class="check" title="テーブルの行を更新する文。MERGE も含む"><input type="radio" value="update">UPDATE</label>
-      <label class="check" title="テーブルの行を削除する文。TRUNCATE も含む"><input type="radio" value="delete">DELETE</label>
+      <label class="check" title="テーブルに行を作る文。MERGE の WHEN NOT MATCHED THEN INSERT も含む"><input type="radio" value="insert">INSERT</label>
+      <label class="check" title="テーブルの行を更新する文。MERGE の WHEN MATCHED THEN UPDATE と、ON DUPLICATE KEY UPDATE などを書いた INSERT も含む"><input type="radio" value="update">UPDATE</label>
+      <label class="check" title="テーブルの行を削除する文。TRUNCATE と、MERGE の DELETE も含む"><input type="radio" value="delete">DELETE</label>
     </div>
     <p class="b-row-result"><span class="b-desc"></span><span class="b-row-count"></span></p>
     <p class="b-row-hint"></p>
   </li>
 </template>
 
-<dialog id="viewer-dialog" class="viewer-dialog" aria-label="大きく表示した SQL とソース">
+<dialog id="viewer-dialog" class="viewer-dialog" aria-label="大きく表示した詳細の欄">
   <div id="viewer-host" class="viewer-host"></div>
 </dialog>
 

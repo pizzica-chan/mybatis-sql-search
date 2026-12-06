@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<!-- 呼び出し元の検索の書き方を確かめる文。SQL の中身は確かめない -->
+<mapper namespace="p.mapper.MemberMapper">
+  <select id="findById">SELECT id FROM members WHERE id = #{id}</select>
+  <insert id="insert">INSERT INTO members (name) VALUES (#{name})</insert>
+  <update id="update">UPDATE members SET name = #{name} WHERE id = #{id}</update>
+  <select id="search">SELECT id FROM members ORDER BY ${sortColumn}</select>
+  <select id="searchByMap">SELECT id FROM members ORDER BY ${orderBy}</select>
+  <select id="searchPage">SELECT id FROM members LIMIT #{limit}</select>
+  <insert id="insertAll">INSERT INTO members (name) VALUES (#{name})</insert>
+  <insert id="insertTags">INSERT INTO member_tags (tag) VALUES (#{tag})</insert>
+  <select id="countBy">SELECT ${groupColumn}, COUNT(*) FROM members GROUP BY ${groupColumn}</select>
+  <update id="updateStatus">UPDATE members SET status = #{status}</update>
+  <select id="findDormant">SELECT id FROM members WHERE status = 'DORMANT'</select>
+  <delete id="purgeWithdrawn">DELETE FROM members WHERE status = 'WITHDRAWN'</delete>
+  <select id="findArchived">SELECT id FROM members WHERE status = 'ARCHIVED'</select>
+</mapper>

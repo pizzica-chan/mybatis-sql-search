@@ -10,4 +10,9 @@ public class OrphanService {
     public Object orphan(long userId) {
         return userMapper.findOrders(userId);
     }
+
+    /** private で、クラスの中からも呼んでいない */
+    private Object unused() {
+        return userMapper.findOrders(0L);
+    }
 }

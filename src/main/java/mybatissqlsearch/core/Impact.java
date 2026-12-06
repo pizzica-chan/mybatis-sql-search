@@ -1,5 +1,6 @@
 package mybatissqlsearch.core;
 
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -38,9 +39,14 @@ public final class Impact {
 
     /**
      * 文を呼び出している場所。method はその場所を含むメソッドの番号（メソッドの外なら -1）。
-     * via は、resultMap のネストした select でこの文を実行する文（コードが呼ぶのはその文）。直接の呼び出しなら空文字
+     * via は、resultMap のネストした select でこの文を実行する文（コードが呼ぶのはその文）。直接の呼び出しなら空文字。
+     * note は、この文を呼ぶとは限らない呼び出しの理由（{@link Caller#NAMESPACE_UNKNOWN}）。確かな呼び出しなら空文字
      */
-    public record Start(int method, int line, String relativePath, String code, String via) {
+    public record Start(int method, int line, Path file, String relativePath, String code, String via, String note) {
+
+        public Start(int method, int line, Path file, String relativePath, String code, String via) {
+            this(method, line, file, relativePath, code, via, "");
+        }
     }
 
     public record StatementImpact(int idx, List<Start> starts, boolean truncated) {
@@ -48,9 +54,10 @@ public final class Impact {
 
     /**
      * 文から経路の上の端までの経路。path は上の端のメソッドから、文を呼び出しているメソッドまでの順。
-     * via は、path の最後のメソッドが呼ぶ文で、resultMap のネストした select でこの文を実行するもの。直接呼ぶなら空文字
+     * via は、path の最後のメソッドが呼ぶ文で、resultMap のネストした select でこの文を実行するもの。直接呼ぶなら空文字。
+     * note は、path の最後のメソッドがこの文を呼ぶとは限らないときの理由（{@link Caller#NAMESPACE_UNKNOWN}）。確かなら空文字
      */
-    public record Route(int top, Top kind, int idx, List<Integer> path, String via) {
+    public record Route(int top, Top kind, int idx, List<Integer> path, String via, String note) {
     }
 
     /**
@@ -63,6 +70,38 @@ public final class Impact {
     private Impact() {
     }
 
+    /** 文を呼び出している場所。呼び出し元の検索で見つけた場所に、呼び出しの木で見つけた場所を足す */
+    public static List<Start> starts(CallGraph graph, SqlStatement s) {
+        List<Start> starts = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Caller c : s.callers()) {
+            CallGraph.Method m = graph.methodAt(c.file(), c.line());
+            starts.add(new Start(m == null ? -1 : m.id(), c.line(), c.file(), c.relativePath(), c.code(), c.via(),
+                    c.note()));
+            seen.add(c.relativePath() + ":" + c.line());
+        }
+        // 呼び出し元の検索と呼び出しの木は、型の決め方が少し違う（呼び出しの木は static メソッドの呼び出しなども見る）ので、
+        // 呼び出しの木で見つけた呼び出しも足す
+        for (CallGraph.CallSite c : graph.callsTo(s.namespace(), s.id())) {
+            CallGraph.Method m = graph.method(c.from());
+            if (seen.add(m.relativePath() + ":" + c.line())) {
+                starts.add(new Start(m.id(), c.line(), m.file(), m.relativePath(), "", ""));
+            }
+        }
+        // resultMap のネストした select でこの文を実行する文も、呼び出しの木で見つけた呼び出しを足す
+        for (String via : s.runBy()) {
+            int dot = via.lastIndexOf('.');
+            for (CallGraph.CallSite c : dot < 0 ? List.<CallGraph.CallSite>of()
+                    : graph.callsTo(via.substring(0, dot), via.substring(dot + 1))) {
+                CallGraph.Method m = graph.method(c.from());
+                if (seen.add(m.relativePath() + ":" + c.line())) {
+                    starts.add(new Start(m.id(), c.line(), m.file(), m.relativePath(), "", via));
+                }
+            }
+        }
+        return starts;
+    }
+
     /** idxs の文の影響範囲を調べる */
     public static Result analyze(CallGraph graph, List<SqlStatement> all, List<Integer> idxs) {
         List<StatementImpact> statements = new ArrayList<>();
@@ -71,41 +110,21 @@ public final class Impact {
         boolean truncated = false;
         for (int idx : idxs) {
             SqlStatement s = all.get(idx);
-            List<Start> starts = new ArrayList<>();
-            Set<String> seen = new HashSet<>();
-            for (Caller c : s.callers()) {
-                CallGraph.Method m = graph.methodAt(c.file(), c.line());
-                starts.add(new Start(m == null ? -1 : m.id(), c.line(), c.relativePath(), c.code(), c.via()));
-                seen.add(c.relativePath() + ":" + c.line());
-            }
-            // 呼び出し元の検索と呼び出しの木は、型の決め方が少し違う（呼び出しの木は static メソッドの呼び出しなども見る）ので、
-            // 呼び出しの木で見つけた呼び出しも足す
-            for (CallGraph.CallSite c : graph.callsTo(s.namespace(), s.id())) {
-                CallGraph.Method m = graph.method(c.from());
-                if (seen.add(m.relativePath() + ":" + c.line())) {
-                    starts.add(new Start(m.id(), c.line(), m.relativePath(), "", ""));
-                }
-            }
-            // resultMap のネストした select でこの文を実行する文も、呼び出しの木で見つけた呼び出しを足す
-            for (String via : s.runBy()) {
-                int dot = via.lastIndexOf('.');
-                for (CallGraph.CallSite c : dot < 0 ? List.<CallGraph.CallSite>of()
-                        : graph.callsTo(via.substring(0, dot), via.substring(dot + 1))) {
-                    CallGraph.Method m = graph.method(c.from());
-                    if (seen.add(m.relativePath() + ":" + c.line())) {
-                        starts.add(new Start(m.id(), c.line(), m.relativePath(), "", via));
-                    }
-                }
-            }
+            List<Start> starts = starts(graph, s);
             // 文に近いメソッドから順にたどる。child は、そのメソッドが呼んでいる、文に近い側のメソッド（文を直接呼ぶなら -1）
             Map<Integer, Integer> child = new HashMap<>();
             Map<Integer, Integer> depth = new HashMap<>();
             Deque<Integer> queue = new ArrayDeque<>();
             // 文を呼ぶメソッドから、ネストした select でこの文を実行する文。直接呼ぶ場所があるメソッドは空文字
             Map<Integer, String> viaOf = new HashMap<>();
+            // 文を呼ぶメソッドから、この文を呼ぶとは限らない理由。確かに呼ぶ場所があるメソッドは空文字
+            Map<Integer, String> noteOf = new HashMap<>();
             for (Start st : starts) {
                 if (st.method() >= 0 && (st.via().isEmpty() || !viaOf.containsKey(st.method()))) {
                     viaOf.put(st.method(), st.via());
+                }
+                if (st.method() >= 0 && (st.note().isEmpty() || !noteOf.containsKey(st.method()))) {
+                    noteOf.put(st.method(), st.note());
                 }
             }
             for (Start st : starts) {
@@ -127,7 +146,9 @@ public final class Impact {
                 if (top != null) {
                     if (routes.size() < MAX_ROUTES) {
                         List<Integer> path = path(m, child);
-                        routes.add(new Route(m, top, idx, path, viaOf.getOrDefault(path.get(path.size() - 1), "")));
+                        int last = path.get(path.size() - 1);
+                        routes.add(new Route(m, top, idx, path, viaOf.getOrDefault(last, ""),
+                                noteOf.getOrDefault(last, "")));
                     } else {
                         cut = true;
                     }

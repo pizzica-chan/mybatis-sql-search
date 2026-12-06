@@ -54,6 +54,11 @@ final class AppState {
 
     /** 読み込みを始める。すでに読み込み中なら何もせず false を返す。 */
     synchronized boolean startLoad(Path root, Runnable onSuccess) {
+        return startLoad(root, true, onSuccess);
+    }
+
+    /** @param traceVariables SQL に残った ${...} の値を、呼び出し元からたどるか */
+    synchronized boolean startLoad(Path root, boolean traceVariables, Runnable onSuccess) {
         if (loading) {
             return false;
         }
@@ -63,7 +68,7 @@ final class AppState {
         loadingFolder = root.toString();
         loader.execute(() -> {
             try {
-                LoadResult result = MapperScanner.load(root, p -> progress = p);
+                LoadResult result = MapperScanner.load(root, p -> progress = p, traceVariables);
                 synchronized (AppState.this) {
                     snapshot = new Snapshot(result, nextGeneration++, LocalDateTime.now());
                 }

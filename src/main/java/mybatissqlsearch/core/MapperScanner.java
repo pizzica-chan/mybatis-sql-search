@@ -12,7 +12,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -22,11 +24,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import mybatissqlsearch.javasrc.CallerFinder;
 import mybatissqlsearch.javasrc.JavaMapperReader;
+import mybatissqlsearch.javasrc.VariableTracer;
 import mybatissqlsearch.javasrc.JavaSources;
 import mybatissqlsearch.model.Caller;
 import mybatissqlsearch.model.LoadResult;
 import mybatissqlsearch.model.SqlAnalysis;
 import mybatissqlsearch.model.SqlStatement;
+import mybatissqlsearch.model.SqlVariable;
 import mybatissqlsearch.model.XmlBean;
 import mybatissqlsearch.sql.SqlAnalyzer;
 import mybatissqlsearch.xml.XNode;
@@ -38,7 +42,7 @@ import org.xml.sax.SAXParseException;
  *
  * <p>読む順番は次のとおり。
  * <ol>
- *   <li>mybatis-config.xml と application.properties から、${...} を置き換える値を読む</li>
+ *   <li>mybatis-config.xml、application.properties、application.yml から、${...} を置き換える値を読む</li>
  *   <li>すべての mapper XML の sql 要素を集める（ほかの mapper の sql 要素も include できるため）</li>
  *   <li>mapper XML の文と、Java のアノテーションの文を SQL に展開する</li>
  *   <li>展開した SQL を構文解析して、テーブルと列を取り出す（並列に行う）</li>
@@ -49,10 +53,16 @@ public final class MapperScanner {
     private static final Set<String> STATEMENT_TAGS = Set.of("select", "insert", "update", "delete");
     /** 読まないフォルダ。target などのビルドの出力には、ソースと同じ mapper XML のコピーがあるため読まない。 */
     private static final Set<String> SKIP_DIRS = Set.of(
-            ".git", ".svn", ".hg", "node_modules", ".idea", ".gradle", ".vscode", ".settings",
-            "target", "build", "bin", "out");
+            ".git", ".svn", ".hg", "node_modules", ".idea", ".gradle", ".vscode", ".settings");
+
+    /**
+     * ビルドの出力のフォルダの名前。ソースのフォルダ（src）の中では、パッケージの名前（com.example.batch.out など）
+     * やリソースのフォルダの名前のことがあるので読む
+     */
+    private static final Set<String> OUTPUT_DIRS = Set.of("target", "build", "bin", "out");
     private static final Pattern MAPPER_ROOT = Pattern.compile("<mapper[\\s>]");
     private static final Pattern CONFIG_ROOT = Pattern.compile("<configuration[\\s>]");
+    private static final Pattern SQL_MAP_ROOT = Pattern.compile("<sqlMap[\\s>]");
     private static final Pattern MAPPER_DOCTYPE = Pattern.compile("<!DOCTYPE\\s+mapper[\\s>]");
     private static final Pattern XML_ENCODING = Pattern.compile(
             "^\\s*<\\?xml[^>]*encoding\\s*=\\s*[\"']([A-Za-z0-9._:-]+)[\"']");
@@ -60,7 +70,7 @@ public final class MapperScanner {
     private record Mapper(Path file, String relativePath, String namespace, XNode root, String[] lines) {
     }
 
-    private record Files3(List<Path> xml, List<Path> java, List<Path> properties) {
+    private record Files3(List<Path> xml, List<Path> java, List<Path> properties, List<String> failed) {
         List<Path> all() {
             List<Path> all = new ArrayList<>(xml);
             all.addAll(java);
@@ -77,9 +87,17 @@ public final class MapperScanner {
      * @param progress 読み込みの進み具合を受け取る。不要なら null
      */
     public static LoadResult load(Path root, Consumer<String> progress) throws IOException {
+        return load(root, progress, true);
+    }
+
+    /**
+     * @param traceVariables SQL に残った ${...} の値を、呼び出し元からたどるか。たどらなければ、文の variables は空
+     */
+    public static LoadResult load(Path root, Consumer<String> progress, boolean traceVariables) throws IOException {
         Consumer<String> report = progress == null ? s -> { } : progress;
         List<String> warnings = Collections.synchronizedList(new ArrayList<>());
         Files3 files = findFiles(root);
+        warnings.addAll(files.failed());
 
         ConfigProperties config = new ConfigProperties(root, files.properties(), warnings::add);
         List<Mapper> mappers = new ArrayList<>();
@@ -123,10 +141,25 @@ public final class MapperScanner {
 
         warnDuplicates(resolved, warnings);
 
+        // SQL に残った ${...} の値を、呼び出し元からたどる
+        if (traceVariables) {
+            report.accept("${...} の値をたどり中");
+        }
+        VariableTracer tracer = new VariableTracer(sources);
+        Map<ResolvedStatement, List<SqlVariable>> variables = new IdentityHashMap<>();
+        for (ResolvedStatement r : resolved) {
+            if (traceVariables && r.resolved().annotated().contains("${")) {
+                variables.put(r, tracer.trace(r.namespace(), r.id(), r.resolved().annotated(),
+                        nested.callers().getOrDefault(qualify(r.namespace(), r.id()), List.of()),
+                        javaReader.providerMethod(r)));
+            }
+        }
+
         report.accept("SQL を構文解析中: " + resolved.size() + " 件");
         List<SqlStatement> statements = resolved.parallelStream()
                 .map(r -> analyze(r, nested.callers().getOrDefault(qualify(r.namespace(), r.id()), List.of()),
-                        nested.runBy().getOrDefault(qualify(r.namespace(), r.id()), List.of())))
+                        nested.runBy().getOrDefault(qualify(r.namespace(), r.id()), List.of()),
+                        variables.getOrDefault(r, List.of())))
                 .toList();
 
         report.accept("読み込み完了");
@@ -138,7 +171,8 @@ public final class MapperScanner {
         return namespace == null || namespace.isEmpty() ? id : namespace + "." + id;
     }
 
-    private static SqlStatement analyze(ResolvedStatement r, List<Caller> callers, List<String> runBy) {
+    private static SqlStatement analyze(ResolvedStatement r, List<Caller> callers, List<String> runBy,
+                                        List<SqlVariable> variables) {
         SqlResolver.Resolved sql = r.resolved();
         SqlAnalysis analysis;
         try {
@@ -147,10 +181,101 @@ public final class MapperScanner {
             // 1 つの文の解析に失敗しても、ほかの文は読み込めるようにする
             analysis = new SqlAnalysis(false, false, "解析中にエラーが起きました: " + e, 0, 0, Map.of(), Map.of());
         }
+        // selectKey の SQL（シーケンスや採番のテーブル）も、検索とテーブルの一覧に含める
+        String searchText = SqlText.collapse(sql.plain());
+        List<String> notes = new ArrayList<>(r.notes());
+        // <select>${sql}</select> のように SQL の全体を受け取る文は、呼び出し元が渡す SQL からテーブルと列を取り出す
+        List<String> passed = wholeSqlValues(sql.plain(), variables);
+        if (!passed.isEmpty()) {
+            boolean replaced = false;
+            try {
+                SqlAnalysis fromCallers = SqlAnalyzer.analyze(passed, String.join("\n", passed), r.type());
+                if (!fromCallers.tables().isEmpty()) {
+                    analysis = fromCallers;
+                    replaced = true;
+                }
+            } catch (RuntimeException | StackOverflowError e) {
+                // 呼び出し元の SQL を解析できなければ、元の結果のまま
+            }
+            searchText += "\n" + String.join("\n", passed);
+            notes.add("SQL の全体を ${...} で受け取る文です。呼び出し元が渡す SQL（" + passed.size() + " 通り）を検索の対象にし"
+                    + (replaced ? "、テーブルと列もその SQL から取り出しました" : "ました（その SQL からはテーブルを取り出せませんでした）")
+                    + "。値の決まらない呼び出し元の SQL は含みません。");
+        }
+        for (String key : selectKeys(sql.annotated())) {
+            searchText += "\n" + key;
+            analysis = withSelectKey(analysis, key);
+        }
         return new SqlStatement(r.file(), r.relativePath(), r.namespace(), r.id(), r.type(), r.databaseId(),
                 r.source(), r.startLine(), r.endLine(), sql.annotated(), sql.plain(),
-                SqlText.collapse(sql.plain()), r.raw(), List.copyOf(r.notes()), analysis, List.copyOf(callers),
-                List.copyOf(runBy));
+                searchText, r.raw(), List.copyOf(notes), analysis, List.copyOf(callers),
+                List.copyOf(runBy), List.copyOf(variables));
+    }
+
+    /** SQL の全体が 1 つの ${...} のとき、呼び出し元がそこに渡す SQL（ソースから値が決まるものだけ。最大 50 通り） */
+    static List<String> wholeSqlValues(String plain, List<SqlVariable> variables) {
+        Matcher m = WHOLE_VARIABLE.matcher(plain.strip());
+        if (!m.matches()) {
+            return List.of();
+        }
+        Set<String> values = new LinkedHashSet<>();
+        for (SqlVariable v : variables) {
+            if (!v.name().equals(m.group(1).strip())) {
+                continue;
+            }
+            for (SqlVariable.Site site : v.sites()) {
+                if (site.kind() == SqlVariable.Kind.CONSTANT) {
+                    for (String value : site.values()) {
+                        if (!value.isBlank() && values.size() < 50) {
+                            values.add(value);
+                        }
+                    }
+                }
+            }
+        }
+        return List.copyOf(values);
+    }
+
+    private static final Pattern WHOLE_VARIABLE = Pattern.compile("\\$\\{([^}]+)\\}");
+
+    /** 条件付きの SQL に残した selectKey のコメント（mapper XML の selectKey と @SelectKey）の SQL */
+    private static final Pattern SELECT_KEY = Pattern.compile("/\\*SELECTKEY[^:]*: (.*?)\\*/");
+
+    static List<String> selectKeys(String annotated) {
+        List<String> list = new ArrayList<>();
+        Matcher m = SELECT_KEY.matcher(annotated);
+        while (m.find()) {
+            String sql = m.group(1).replace("* /", "*/").trim();
+            if (!sql.isEmpty()) {
+                list.add(sql);
+            }
+        }
+        return list;
+    }
+
+    /** selectKey の SQL が読むテーブルと列を、文の解析の結果に足す */
+    private static SqlAnalysis withSelectKey(SqlAnalysis analysis, String key) {
+        SqlAnalysis k;
+        try {
+            k = SqlAnalyzer.analyze(List.of(key), key, "SELECT");
+        } catch (RuntimeException | StackOverflowError e) {
+            return analysis;
+        }
+        if (k.tables().isEmpty() && k.columns().isEmpty()) {
+            return analysis;
+        }
+        Map<String, Set<SqlAnalysis.Op>> tables = new LinkedHashMap<>();
+        analysis.tables().forEach((t, ops) -> tables.computeIfAbsent(t, x -> java.util.EnumSet.noneOf(SqlAnalysis.Op.class))
+                .addAll(ops));
+        k.tables().forEach((t, ops) -> tables.computeIfAbsent(t, x -> java.util.EnumSet.noneOf(SqlAnalysis.Op.class))
+                .addAll(ops));
+        Map<String, Set<SqlAnalysis.Clause>> columns = new LinkedHashMap<>();
+        analysis.columns().forEach((c, cl) -> columns.computeIfAbsent(c, x -> java.util.EnumSet.noneOf(SqlAnalysis.Clause.class))
+                .addAll(cl));
+        k.columns().forEach((c, cl) -> columns.computeIfAbsent(c, x -> java.util.EnumSet.noneOf(SqlAnalysis.Clause.class))
+                .addAll(cl));
+        return new SqlAnalysis(analysis.parsed(), analysis.heuristic(), analysis.error(), analysis.variants(),
+                analysis.failed(), tables, columns);
     }
 
     /** mapper XML なら読み込んで返す。mybatis-config.xml なら properties を読んで null を返す。 */
@@ -168,14 +293,18 @@ public final class MapperScanner {
         boolean isMapper = MAPPER_ROOT.matcher(text).find();
         boolean isConfig = CONFIG_ROOT.matcher(text).find();
         if (!isMapper && !isConfig) {
+            if (SQL_MAP_ROOT.matcher(text).find()) {
+                warnings.add(relative + ": iBATIS 2 の SQL マップ（sqlMap）なので読みません。読むのは MyBatis 3 の mapper XML です");
+            }
             if (SpringXmlBeans.BEANS_ROOT.matcher(text).find()) {
                 xmlBeans.addAll(SpringXmlBeans.read(bytes));
+                config.readSpringXml(bytes);
             }
             return null;
         }
         XNode node;
         try {
-            node = XmlLoader.parse(bytes, file.toUri().toString());
+            node = XmlLoader.parseText(text, file.toUri().toString());
         } catch (SAXParseException e) {
             if (isMapper) {
                 warnings.add(relative + ":" + e.getLineNumber() + ": XML として解析できません: " + e.getMessage());
@@ -282,15 +411,30 @@ public final class MapperScanner {
         }
     }
 
+    /** 読み込むフォルダからの相対パス relative の、自分より上に src のフォルダがあるか */
+    static boolean insideSource(Path relative) {
+        for (int i = 0; i < relative.getNameCount() - 1; i++) {
+            if (relative.getName(i).toString().equals("src")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static Files3 findFiles(Path root) throws IOException {
         List<Path> xml = new ArrayList<>();
         List<Path> java = new ArrayList<>();
         List<Path> properties = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 Path name = dir.getFileName();
-                if (!dir.equals(root) && name != null && SKIP_DIRS.contains(name.toString())) {
+                if (dir.equals(root) || name == null) {
+                    return FileVisitResult.CONTINUE;
+                }
+                if (SKIP_DIRS.contains(name.toString())
+                        || OUTPUT_DIRS.contains(name.toString()) && !insideSource(root.relativize(dir))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 return FileVisitResult.CONTINUE;
@@ -306,7 +450,8 @@ public final class MapperScanner {
                     xml.add(file);
                 } else if (name.endsWith(".java")) {
                     java.add(file);
-                } else if (name.endsWith(".properties")) {
+                } else if (name.endsWith(".properties")
+                        || name.startsWith("application") && (name.endsWith(".yml") || name.endsWith(".yaml"))) {
                     properties.add(file);
                 }
                 return FileVisitResult.CONTINUE;
@@ -314,6 +459,7 @@ public final class MapperScanner {
 
             @Override
             public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                failed.add(root.relativize(file) + ": 読み込めないので、中のファイルを読んでいません: " + exc.getMessage());
                 return FileVisitResult.CONTINUE;
             }
         });
@@ -321,10 +467,12 @@ public final class MapperScanner {
         xml.sort(byName);
         java.sort(byName);
         properties.sort(byName);
-        return new Files3(xml, java, properties);
+        return new Files3(xml, java, properties, failed);
     }
 
     /** XML 宣言の encoding に従って文字列にする。指定が無いか不明なら UTF-8 とみなす。 */
+    private static final Set<String> SHIFT_JIS_NAMES = Set.of("Shift_JIS", "windows-31j");
+
     public static String decode(byte[] bytes) {
         int offset = 0;
         if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
@@ -336,6 +484,10 @@ public final class MapperScanner {
         if (m.find()) {
             try {
                 charset = Charset.forName(m.group(1));
+                // Shift_JIS と宣言したファイルも、Windows で書いた機種依存文字（①、㈱、髙 など）を読めるように Windows-31J で読む
+                if (SHIFT_JIS_NAMES.contains(charset.name())) {
+                    charset = Charset.forName("windows-31j");
+                }
             } catch (Exception ignored) {
                 // 知らない文字コードは UTF-8 として読む
             }

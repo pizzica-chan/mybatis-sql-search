@@ -85,7 +85,9 @@ class MapperScannerTest {
     @Test
     void trimAndSelectKey() {
         SqlStatement s = get("com.example.UserMapper.insertUser");
-        assertEquals("INSERT INTO users (id, name) VALUES ( #{id}, #{name} )", s.searchText());
+        // selectKey の SQL も検索できるように、検索に使う SQL のあとに足す
+        assertEquals("INSERT INTO users (id, name) VALUES ( #{id}, #{name} )\nSELECT nextval('user_seq')", s.searchText());
+        assertEquals("INSERT INTO users (id, name) VALUES ( #{id}, #{name} )", SqlText.collapse(s.plainSql()));
         assertTrue(s.annotatedSql().contains("SELECTKEY order=BEFORE keyProperty=id resultType=long: SELECT nextval('user_seq')"));
         assertTrue(s.annotatedSql().contains("/*BIND pattern = '%' + name + '%'*/"));
         assertEquals("users(C)", s.tables());

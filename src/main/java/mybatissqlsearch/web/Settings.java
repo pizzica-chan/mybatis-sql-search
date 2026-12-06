@@ -39,4 +39,13 @@ final class Settings {
     synchronized void setEditorCommand(String command) {
         prefs.put("editorCommand", command == null ? "" : command.trim());
     }
+
+    /** SQL に残った ${...} の値を、呼び出し元からたどるか。既定はたどる */
+    synchronized boolean traceVariables() {
+        return prefs.getBoolean("traceVariables", true);
+    }
+
+    synchronized void setTraceVariables(boolean on) {
+        prefs.putBoolean("traceVariables", on);
+    }
 }

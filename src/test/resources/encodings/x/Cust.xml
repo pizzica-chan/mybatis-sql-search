@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="Shift_JIS"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<!-- 顧客のマッパー -->
+<mapper namespace="x.CustMapper">
+  <select id="find" resultType="map">SELECT 顧客名 FROM 顧客 WHERE 区分 = '①' AND id = #{id}</select>
+</mapper>

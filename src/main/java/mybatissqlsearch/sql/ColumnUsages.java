@@ -10,7 +10,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import mybatissqlsearch.model.SqlAnalysis.Clause;
+import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.MySQLGroupConcat;
+import net.sf.jsqlparser.expression.WindowDefinition;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.ReturningClause;
@@ -59,6 +63,8 @@ final class ColumnUsages {
     private final IdentityHashMap<Column, EnumSet<Clause>> clauses = new IdentityHashMap<>();
     /** SELECT で付けた別名を ORDER BY などで使ったもの。列ではない。 */
     private final Set<Column> aliasRefs = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    /** JOIN ... USING (列) の列で、両側のテーブルの列に置き換えたもの */
+    private final Set<Column> replaced = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     /** 句を調べて見つけた列。見つけた順。 */
     private final List<Column> found = new ArrayList<>();
     /** 列を書いた範囲で決まったテーブル。決まらない列は "?"。範囲で調べなかった列は入らない。 */
@@ -84,11 +90,61 @@ final class ColumnUsages {
         for (Select s : selects) {
             if (s instanceof PlainSelect ps) {
                 u.plainSelect(ps, !existsSelects.contains(ps));
+            } else if (s instanceof SetOperationList ops) {
+                u.setOperationOrder(ops);
             } else {
                 u.tag(orderBy(s.getOrderByElements()), Clause.ORDER);
             }
         }
         return u;
+    }
+
+    /**
+     * UNION などの最後の ORDER BY。並べ替えに使うのは結果の項目なので、最初の SELECT の項目の名前か別名、または番号で
+     * 何番目の項目かを決め、それぞれの SELECT の同じ番目の項目に書いた列を ORDER BY の列として数える。
+     * 項目を決められない式はそのまま ORDER BY の列にする
+     */
+    private void setOperationOrder(SetOperationList ops) {
+        List<PlainSelect> branches = new ArrayList<>();
+        for (Select each : ops.getSelects() == null ? List.<Select>of() : ops.getSelects()) {
+            Select inner = each;
+            while (inner instanceof ParenthesedSelect p && p.getSelect() != null) {
+                inner = p.getSelect();
+            }
+            branches.add(inner instanceof PlainSelect ps ? ps : null);
+        }
+        PlainSelect first = branches.isEmpty() ? null : branches.get(0);
+        for (Expression e : orderBy(ops.getOrderByElements())) {
+            int index = -1;
+            if (first != null && first.getSelectItems() != null) {
+                List<SelectItem<?>> items = first.getSelectItems();
+                if (e instanceof net.sf.jsqlparser.expression.LongValue n && n.getValue() >= 1 && n.getValue() <= items.size()) {
+                    index = (int) n.getValue() - 1;
+                } else if (e instanceof Column c && (c.getTable() == null || c.getTable().getName() == null)) {
+                    for (int i = 0; i < items.size() && index < 0; i++) {
+                        SelectItem<?> item = items.get(i);
+                        String name = item.getAlias() != null && item.getAlias().getName() != null
+                                ? item.getAlias().getName()
+                                : item.getExpression() instanceof Column ic ? ic.getColumnName() : null;
+                        if (name != null && key(name).equals(key(c.getColumnName()))) {
+                            index = i;
+                        }
+                    }
+                }
+            }
+            if (index < 0) {
+                tag(e, Clause.ORDER);
+                continue;
+            }
+            if (e instanceof Column c) {
+                aliasRefs.add(c);
+            }
+            for (PlainSelect b : branches) {
+                if (b != null && b.getSelectItems() != null && index < b.getSelectItems().size()) {
+                    tag(b.getSelectItems().get(index).getExpression(), Clause.ORDER);
+                }
+            }
+        }
     }
 
     /**
@@ -99,9 +155,9 @@ final class ColumnUsages {
         return found;
     }
 
-    /** SELECT で付けた別名を参照しているだけで、列ではないか。 */
+    /** SELECT で付けた別名を参照しているだけで、列ではないか。USING の列を両側のテーブルの列に置き換えた元の列も含む */
     boolean isSelectAlias(Column c) {
-        return aliasRefs.contains(c);
+        return aliasRefs.contains(c) || replaced.contains(c);
     }
 
     Set<Clause> clauses(Column c) {
@@ -158,8 +214,9 @@ final class ColumnUsages {
             List<Object> nodes = new ArrayList<>();
             List<Column> written = sets(upd.getUpdateSets(), nodes);
             nodes.add(tag(upd.getWhere(), Clause.WHERE));
-            nodes.addAll(joins(upd.getStartJoins()));
-            nodes.addAll(joins(upd.getJoins()));
+            nodes.addAll(joins(upd.getTable(), upd.getStartJoins()));
+            // UPDATE t SET ... FROM a JOIN b USING (k) の JOIN の左は、FROM に書いたもの
+            nodes.addAll(joins(upd.getFromItem() != null ? upd.getFromItem() : upd.getTable(), upd.getJoins()));
             nodes.add(tag(orderBy(upd.getOrderByElements()), Clause.ORDER));
             nodes.add(returning(upd.getReturningClause()));
             scope.resolve(nodes);
@@ -176,7 +233,7 @@ final class ColumnUsages {
             scope.addJoins(del.getJoins());
             List<Object> nodes = new ArrayList<>();
             nodes.add(tag(del.getWhere(), Clause.WHERE));
-            nodes.addAll(joins(del.getJoins()));
+            nodes.addAll(joins(del.getTable(), del.getJoins()));
             nodes.add(tag(orderBy(del.getOrderByElements()), Clause.ORDER));
             nodes.add(returning(del.getReturningClause()));
             scope.resolve(nodes);
@@ -264,56 +321,112 @@ final class ColumnUsages {
                     }
                 }
             }
+            items.addAll(namedWindowExpressions(ps));
             nodes.add(tag(items, Clause.SELECT));
         }
-        nodes.addAll(joins(ps.getJoins()));
+        nodes.addAll(joins(ps.getFromItem(), ps.getJoins()));
         nodes.add(tag(ps.getWhere(), Clause.WHERE));
         if (ps.getGroupBy() != null) {
             nodes.add(tag(ps.getGroupBy().getGroupByExpressionList(), Clause.GROUP));
         }
         nodes.add(tag(ps.getHaving(), Clause.HAVING));
-        List<Column> ordering = tag(orderBy(ps.getOrderByElements()), Clause.ORDER);
+        List<Expression> orderExpressions = orderBy(ps.getOrderByElements());
+        List<Column> ordering = tag(orderExpressions, Clause.ORDER);
         nodes.add(ordering);
-        markSelectAliases(ps, ordering);
+        nodes.add(markSelectAliases(ps, orderExpressions, ordering, Clause.ORDER));
         if (ps.getGroupBy() != null) {
-            markSelectAliases(ps, columnsIn(ps.getGroupBy().getGroupByExpressionList()));
+            List<Expression> groupExpressions = new ArrayList<>();
+            for (Object o : ps.getGroupBy().getGroupByExpressionList()) {
+                if (o instanceof Expression e) {
+                    groupExpressions.add(e);
+                }
+            }
+            nodes.add(markSelectAliases(ps, groupExpressions, columnsIn(groupExpressions), Clause.GROUP));
         }
         scope.resolve(nodes);
     }
 
-    /** ORDER BY cnt のように、SELECT で付けた別名だけを書いたものを、列から外す。 */
-    private void markSelectAliases(PlainSelect ps, List<Column> columns) {
-        if (ps.getSelectItems() == null || columns.isEmpty()) {
-            return;
+    /**
+     * ORDER BY cnt のように、SELECT で付けた別名だけを書いたものを、列から外す。その別名の項目と、ORDER BY 2 のように
+     * 番号で指した項目に書いた列は、clause の句の列としても数える（SELECT u.name AS n ... ORDER BY n の users.name）
+     */
+    private List<Column> markSelectAliases(PlainSelect ps, List<Expression> expressions, List<Column> columns,
+            Clause clause) {
+        List<Column> out = new ArrayList<>();
+        List<SelectItem<?>> items = ps.getSelectItems();
+        if (items == null || expressions.isEmpty()) {
+            return out;
         }
-        Set<String> aliases = new java.util.HashSet<>();
-        for (SelectItem<?> item : ps.getSelectItems()) {
+        Map<String, SelectItem<?>> aliases = new HashMap<>();
+        for (SelectItem<?> item : items) {
             if (item.getAlias() != null && item.getAlias().getName() != null) {
-                aliases.add(key(item.getAlias().getName()));
+                aliases.putIfAbsent(key(item.getAlias().getName()), item);
             }
         }
         for (Column c : columns) {
-            if ((c.getTable() == null || c.getTable().getName() == null) && aliases.contains(key(c.getColumnName()))) {
+            SelectItem<?> item = aliases.get(key(c.getColumnName()));
+            if ((c.getTable() == null || c.getTable().getName() == null) && item != null) {
                 aliasRefs.add(c);
+                out.addAll(tag(item.getExpression(), clause));
             }
         }
+        for (Expression e : expressions) {
+            if (e instanceof net.sf.jsqlparser.expression.LongValue n && n.getValue() >= 1 && n.getValue() <= items.size()) {
+                out.addAll(tag(items.get((int) n.getValue() - 1).getExpression(), clause));
+            }
+        }
+        return out;
     }
 
-    private List<Object> joins(List<Join> joins) {
+    /**
+     * JOIN の ON と USING の列。USING (user_id) の列は、結合する両方のテーブルの列なので、JOIN の右のテーブルの列と、
+     * 左が FROM のテーブル 1 つだけならそのテーブルの列として記録する（左が 2 つ以上なら、どのテーブルの列か決めない）。
+     */
+    private List<Object> joins(FromItem from, List<Join> joins) {
         List<Object> nodes = new ArrayList<>();
         if (joins == null) {
             return nodes;
         }
-        for (Join j : joins) {
+        for (int i = 0; i < joins.size(); i++) {
+            Join j = joins.get(i);
             Collection<Expression> on = j.getOnExpressions();
             if (on != null) {
                 nodes.add(tag(new ArrayList<>(on), Clause.JOIN));
             }
-            if (j.getUsingColumns() != null) {
-                nodes.add(tag(new ArrayList<Expression>(j.getUsingColumns()), Clause.JOIN));
+            if (j.getUsingColumns() == null) {
+                continue;
             }
+            List<Expression> using = new ArrayList<>();
+            Table right = sideOf(j.getFromItem());
+            Table left = i == 0 ? sideOf(from) : null;
+            for (Column c : j.getUsingColumns()) {
+                if (right == null || c.getTable() != null && c.getTable().getName() != null) {
+                    using.add(c);
+                    continue;
+                }
+                using.add(new Column(right, c.getColumnName()));
+                if (left != null) {
+                    using.add(new Column(left, c.getColumnName()));
+                } else {
+                    using.add(c);
+                    continue;
+                }
+                replaced.add(c);
+            }
+            nodes.add(tag(using, Clause.JOIN));
         }
         return nodes;
+    }
+
+    /** USING の列を書くときに使う、結合する側の名前（別名か、テーブルの名前） */
+    private static Table sideOf(FromItem item) {
+        if (item == null) {
+            return null;
+        }
+        if (item.getAlias() != null && item.getAlias().getName() != null) {
+            return new Table(item.getAlias().getName());
+        }
+        return item instanceof Table t && t.getName() != null ? t : null;
     }
 
     /** SET の左辺と右辺の列に句を記録し、左辺の列を返す。 */
@@ -642,5 +755,100 @@ final class ColumnUsages {
             found.add(column);
             return super.visit(column, context);
         }
+
+        @Override
+        public <S> Void visit(AnalyticExpression a, S context) {
+            super.visit(a, context);
+            for (Expression e : windowExpressions(a)) {
+                e.accept(this, context);
+            }
+            return null;
+        }
+
+        @Override
+        public <S> Void visit(Function f, S context) {
+            super.visit(f, context);
+            for (Expression e : functionExpressions(f)) {
+                e.accept(this, context);
+            }
+            return null;
+        }
+
+        @Override
+        public <S> Void visit(MySQLGroupConcat g, S context) {
+            super.visit(g, context);
+            for (Expression e : groupConcatExpressions(g)) {
+                e.accept(this, context);
+            }
+            return null;
+        }
+    }
+
+    /** 集計関数の中の ORDER BY（STRING_AGG(x, ',' ORDER BY y) など）と、KEEP (... ORDER BY ...) に書いた式 */
+    static List<Expression> functionExpressions(Function f) {
+        List<Expression> out = new ArrayList<>(orderBy(f.getOrderByElements()));
+        if (f.getKeep() != null) {
+            out.addAll(orderBy(f.getKeep().getOrderByElements()));
+        }
+        return out;
+    }
+
+    /** MySQL の GROUP_CONCAT(x ORDER BY y) の x と y */
+    static List<Expression> groupConcatExpressions(MySQLGroupConcat g) {
+        List<Expression> out = new ArrayList<>();
+        if (g.getExpressionList() != null) {
+            for (Object e : g.getExpressionList()) {
+                if (e instanceof Expression x) {
+                    out.add(x);
+                }
+            }
+        }
+        out.addAll(orderBy(g.getOrderByElements()));
+        return out;
+    }
+
+    /**
+     * ウィンドウ関数の OVER (PARTITION BY ... ORDER BY ...) と、WITHIN GROUP (ORDER BY ...)、KEEP (... ORDER BY ...) に書いた式。
+     * TablesNamesFinder はこれらの中を調べないので、列を集めるときに足す。
+     */
+    static List<Expression> windowExpressions(AnalyticExpression a) {
+        List<Expression> out = new ArrayList<>();
+        if (a.getPartitionExpressionList() != null) {
+            for (Object e : a.getPartitionExpressionList()) {
+                if (e instanceof Expression x) {
+                    out.add(x);
+                }
+            }
+        }
+        out.addAll(orderBy(a.getOrderByElements()));
+        out.addAll(orderBy(a.getFuncOrderBy()));
+        if (a.getKeep() != null) {
+            out.addAll(orderBy(a.getKeep().getOrderByElements()));
+        }
+        if (a.getFilterExpression() != null) {
+            out.add(a.getFilterExpression());
+        }
+        return out;
+    }
+
+    /** SELECT の WINDOW w AS (PARTITION BY ... ORDER BY ...) に書いた式 */
+    static List<Expression> namedWindowExpressions(PlainSelect ps) {
+        List<Expression> out = new ArrayList<>();
+        if (ps.getWindowDefinitions() == null) {
+            return out;
+        }
+        for (WindowDefinition w : ps.getWindowDefinitions()) {
+            if (w.getPartitionBy() != null && w.getPartitionBy().getPartitionExpressionList() != null) {
+                for (Object e : w.getPartitionBy().getPartitionExpressionList()) {
+                    if (e instanceof Expression x) {
+                        out.add(x);
+                    }
+                }
+            }
+            if (w.getOrderBy() != null) {
+                out.addAll(orderBy(w.getOrderBy().getOrderByElements()));
+            }
+        }
+        return out;
     }
 }

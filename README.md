@@ -11,7 +11,8 @@
 - 列ごとに、その列を WHERE・JOIN・SELECT などのどこで使う文が何件あるかを表にする
 - `update:users` や `cond:users.email` のような条件で、構文解析の結果から文を絞り込む。条件は画面で選んで作ることもできる
 - 元の XML や Java の記述を、ファイルの行番号付きで表示する。読み込んだファイルを左端に一覧にし（SQL を書いたファイルは印で見分けられる）、ファイルの全体も表示する
-- 文を呼び出している Java のコードを探し、呼び出しの見つからない文を絞り込む。呼び出し元を API やスケジュールなどの入口までさかのぼり、影響範囲を表示する。呼び出し元のソースを画面に表示し、語が出てくる行やメソッドの定義をたどれる
+- 文を呼び出している Java のコードを探し、呼び出しの見つからない文を絞り込む。呼び出し元を API やスケジュールなどの入口までさかのぼり、影響範囲を表示する。呼び出し元のソースを画面に表示し、語が出てくる行やメソッドの定義をたどれる。文から入口まで、経路の上のメソッドのコードを順に並べて読める
+- SQL に残った `${...}` に入る値を、呼び出し元のソースから読み取って表示する。呼び出し元が引数をそのまま渡しているときは、さらに上の呼び出し元へさかのぼる
 - 検索結果、CRUD 表、列の使われ方の表を CSV に出力する（Excel で開ける UTF-8）
 
 ## 対応する MyBatis の書き方
@@ -24,10 +25,10 @@
 | `<if>`、`<choose>` / `<when>` / `<otherwise>` | すべての分岐を残す。`<choose>` の外に書いた `<when>` と `<otherwise>` は mapper XML では警告する（MyBatis は mapper XML を DTD で検証するので、実行するとエラーになる）。`<script>` の中では MyBatis と同じく、`<when>` を `<if>` と同じに扱う |
 | `<where>`、`<set>`、`<trim>` | `<where>` は先頭の `AND` / `OR` を、`<set>` は先頭と末尾の `,` を、`<trim>` は `prefixOverrides` と `suffixOverrides` に書いたものを、MyBatis と同じ規則で取り除く。`AND(` のように後ろに空白の無い `AND` は MyBatis でも取り除かれないので、警告する。MyBatis はこの中の部品（テキストや `<if>` の中身）を空白を入れずにつなげるので、`<if test="a">x = 1</if><if test="b">AND y = 2</if>` は `x = 1AND y = 2` になる。このように語がつながるところは、MyBatis と同じに展開して警告する |
 | `<foreach>` | 中身を 1 回分だけ展開し、`open` と `close` を付ける |
-| `<bind>`、`<selectKey>` | 条件のコメントとして表示する |
+| `<bind>`、`<selectKey>` | 条件のコメントとして表示する。`<selectKey>` の SQL も検索の対象にし、そのテーブルと列を文のテーブルと列に含める |
 | `<![CDATA[ ]]>`、`&lt;` などの文字参照 | 元の文字に戻す |
 | `databaseId` | 同じ id の文を databaseId ごとに別の文として読む。include の参照先も、MyBatis と同じく、文と同じ databaseId の `<sql>`、databaseId の無い `<sql>` の順に選ぶ |
-| `lang` 属性、`statementType="CALLABLE"` | 文の注意として表示する |
+| `lang` 属性、`statementType="CALLABLE"` | 文の注意として表示する。JDBC の書き方の `{call proc(?)}` と `{? = call fn(?)}` も構文解析する。プロシージャの中で使うテーブルは分からない |
 | 上のどれでもない要素（`<b>` など） | 要素の中の文字だけを SQL に使い、警告する（MyBatis では実行するとエラーになる） |
 
 ### `${...}` の値
@@ -35,20 +36,22 @@
 MyBatis と同じく、次の値で `${...}` を置き換えます。値の分からない `${...}` はそのまま残します。
 
 - mybatis-config.xml の `<properties>`。子の `<property>` を読んだあと、`resource` か `url` で指定したファイルを読む。実行時のクラスパスは分からないので、ファイルは読み込むフォルダの中から、パスの末尾が一致するものを探す
-- Spring Boot の application.properties の `mybatis.configuration-properties.*`
+- Spring Boot の application.properties と application.yml（application-dev.yml なども含む）の `mybatis.configuration-properties.*`。`configurationProperties` のような書き方の違いもSpring と同じく同じ名前として読む。YAML は入れ子のマップと 1 行に書いた値だけを読み、リストの中や、`|` で複数行に書いた値は読まない
+- Spring の XML の設定ファイルで、`SqlSessionFactoryBean` の `configurationProperties` に `<props>`、`<map>`、`<value>` で書いた値
+- Spring で渡した値（上の 2 つ）と mybatis-config.xml の値で同じ名前があるときは、MyBatis と同じく Spring で渡した値を使う
 - include の `<property>`
 - `org.apache.ibatis.parsing.PropertyParser.enable-default-value` が `true` のときは、`${名前:既定値}` の既定値
 
 ### Java のアノテーション
 
-`org.apache.ibatis.annotations` を import している Java のソースを読みます。namespace はインターフェースの完全な名前、id はメソッド名になります。
+`org.apache.ibatis.annotations` を import しているか、そのアノテーションを `@org.apache.ibatis.annotations.Select` のように完全な名前で書いた Java のソースを読みます。namespace はインターフェースの完全な名前、id はメソッド名になります。クラスの中に書いたインターフェースの namespace は、MyBatis と同じく `com.example.Outer$InnerMapper` のように `$` でつないだ名前になります。
 
 | 書き方 | 扱い |
 |---|---|
 | `@Select` / `@Insert` / `@Update` / `@Delete` | 値の配列は MyBatis と同じく空白でつなぐ。文字列の連結、テキストブロック、同じクラスやほかのクラスの定数、static import した定数の値を使う |
 | `<script>` で始まる値 | mapper XML と同じ動的 SQL として展開する。`<include>` は MyBatis では使えない（実行するとエラーになる）ので、参照先を展開して表示したうえで警告する |
 | `databaseId`、`@Select.List` など | databaseId ごとに別の文として読む |
-| `@SelectKey` | 条件のコメントとして表示する |
+| `@SelectKey` | 条件のコメントとして表示する。`<selectKey>` と同じく、その SQL も検索とテーブルと列の対象にする |
 | `@SelectProvider` などの Provider | Provider クラスのメソッドのソースから SQL を推定する（次の節） |
 
 ### Provider の SQL の推定
@@ -56,8 +59,9 @@ MyBatis と同じく、次の値で `${...}` を置き換えます。値の分�
 Provider のメソッドは実行しないで、ソースを読んで SQL を組み立てます。メソッドは MyBatis と同じく、`method` で指定した名前、指定が無ければ `provideSql`（Provider が `ProviderMethodResolver` を実装していれば mapper のメソッドと同じ名前）で、Provider の親クラスから受け継いだメソッドも含めて探します。`method` を指定せず `provideSql` も無いときは、mapper のメソッドと同じ名前のメソッドがあれば、そのメソッドから推定した SQL を表示し、MyBatis では実行するとエラーになることを「注意」に表示します。
 
 - SQL ビルダー（`new SQL() {{ SELECT(...); FROM(...); }}` や `new SQL().SELECT(...).FROM(...)`）は、呼び出しを書いた順に集めて、MyBatis と同じ形の SQL にする
-- 副問い合わせを別の `new SQL()` で組み立てて引数に渡した SQL も、MyBatis と同じ形にする（変数に入れてから渡したものを含む）。SQL ビルダーを引数に渡した同じクラスのメソッド（`addConditions(sql, p)` のような、共通の条件を足すメソッド）の中の呼び出しも、呼んだ位置に入れる
-- 文字列の組み立ては、`+` による連結、`+=`、`StringBuilder#append`、`StringJoiner#add`、`String.join`（`List.of` や `Arrays.asList` で並べた値を含む）、`String.format`、同じクラスのメソッドの戻り値を追う。同じクラスのメソッドに渡した値（`build("users")` の `"users"`）は、そのメソッドの引数の値として使う
+- 副問い合わせを別の `new SQL()` で組み立てて引数に渡した SQL も、MyBatis と同じ形にする（変数に入れてから渡したものを含む）。SQL ビルダーを引数に渡すメソッド（`addConditions(sql, p)` のような、共通の条件を足すメソッド）の中の呼び出しも、呼んだ位置に入れる。SQL ビルダーを返すメソッド（`SqlParts.base("users").WHERE(...)` の `base`）の中の呼び出しも、同じように入れる
+- 文字列の組み立ては、`+` による連結、`+=`、`StringBuilder#append`、`StringJoiner#add`、`String.join`（`List.of` や `Arrays.asList` で並べた値を含む）、`String.format`、メソッドの戻り値を追う。メソッドに渡した値（`build("users")` の `"users"`）は、そのメソッドの引数の値として使う
+- 追うメソッドは同じクラスと外側のクラス、親クラスのメソッド、static import したメソッド、`SqlUtils.where(...)` のように型の名前で呼ぶほかのクラスの static メソッド。変数に入れたオブジェクトのメソッド（`helper.where()`）は追わない。親クラスのメソッドの中で呼ぶ `table()` のようなメソッドは、Java と同じく、Provider に指定したクラスで上書きしたものを使う
 - `if` の中で足す句もすべて含める
 - 三項演算子（`条件 ? a : b`）は、条件が成り立つ側（`a`）の値を使う
 - メソッドの引数のように、ソースから値が決まらない部分は `${式}` の形で残す
@@ -103,7 +107,7 @@ Java 17 より古い Java で jar を起動すると、必要な Java のバー�
 
 押せる所にマウスを乗せると、画面の下の帯に「クリック: この文の SQL を表示する ／ ダブルクリック: ファイルを開く ／ 右クリック: 文 UserMapper.findById のメニュー」のように、その場所でできる操作を表示します。
 
-テーブル、列、文、呼び出し元、メソッド、ファイル、フォルダ、コードの語を右クリックすると、押した物に合わせた操作のメニューを出します。左クリックと同じ操作は太字にして「クリック」と添えます。絞り込みの項目には検索欄に足す条件（`update:users` など）を添えます。
+テーブル、列、文、呼び出し元、メソッド、`${...}` の値、ファイル、フォルダ、コードの語を右クリックすると、押した物に合わせた操作のメニューを出します。左クリックと同じ操作は太字にして「クリック」と添えます。絞り込みの項目には検索欄に足す条件（`update:users` など）を添えます。
 
 | 右クリックした所 | おもな操作 |
 |---|---|
@@ -111,6 +115,7 @@ Java 17 より古い Java で jar を起動すると、必要な Java のバー�
 | 列（詳細の「参照する列」、列の使われ方の表） | その列を使う文、句ごとにその列を書いた文に絞り込む。その文を除く。列の使われ方の表で見る。名前をコピーする |
 | 文（一覧の行、影響範囲の文） | SQL かファイルの全体を表示する。エディタかエクスプローラーで開く。同じファイルの文に絞り込む。namespace.id をコピーする |
 | 呼び出し元、影響範囲のメソッド | 「ソース」のタブに表示する。エディタで開く。名前か、パスと行をコピーする |
+| `${...}` の値（一覧の札、詳細の「${...} の値」の行） | 呼び出し元ごとの値を表示する。呼び出しの行を「ソース」のタブに表示する。値、名前、渡している式をコピーする |
 | ファイルとフォルダ（左端の一覧） | 表示する。エディタで開く。その下の文に絞り込む。その文を除く。パスをコピーする |
 | 「ソース」のタブの語 | 語に色を付ける。定義に移る。その語を含む文を検索する。語をコピーする |
 | 「SQL」のタブの語 | 詳細のテーブルや列の名前なら、そのテーブルや列のメニューを出す。ほかの語では、その語を含む文を検索するか、語をコピーする |
@@ -119,7 +124,7 @@ Java 17 より古い Java で jar を起動すると、必要な Java のバー�
 
 ### 並べ方と大きく表示
 
-右上の「上下に並べる」を押すと、SQL の一覧を上に、詳細（「SQL」と「ソース」のタブ）を下に並べます。「左右に並べる」を押すと、元の並べ方に戻ります。選んだ並べ方は次に開いたときも使います。上下に並べているときは、この説明の「右の欄」は下の欄のことです。一覧と詳細のあいだの線をドラッグすると、それぞれの大きさを変えられます。
+右上の「上下に並べる」を押すと、SQL の一覧を上に、詳細（「SQL」「呼び出しの流れ」「ソース」のタブ）を下に並べます。「左右に並べる」を押すと、元の並べ方に戻ります。選んだ並べ方は次に開いたときも使います。上下に並べているときは、この説明の「右の欄」は下の欄のことです。一覧と詳細のあいだの線をドラッグすると、それぞれの大きさを変えられます。
 
 詳細のタブの右端の「大きく表示」を押すと、詳細を画面の手前に大きく表示します。語の色付け、定義に移る操作、右クリックのメニューは、大きく表示しているときも使えます。「閉じる」か Esc を押すと、元の場所に戻ります（「ソース」のタブで語に色を付けているときは、Esc で色付けだけをやめます）。テーブルや列で絞り込む操作をすると、絞り込んだ一覧が見えるように閉じます。ファイル、文、呼び出し元、メソッドの右クリックのメニューにも、大きく表示する項目があります。
 
@@ -128,7 +133,7 @@ Java 17 より古い Java で jar を起動すると、必要な Java のバー�
 | 入力の例 | 探す文 |
 |---|---|
 | `users email` | `users` と `email` の両方を含む文 |
-| `"order by u.id"` | 空白を含む語句 `order by u.id` を含む文 |
+| `"order by u.id"` | 空白を含む語句 `order by u.id` を含む文。閉じていない `"` は無いものとして探す |
 | `users -delete` | `users` を含み、`delete` を含まない文 |
 | `a.id=b.id` | `a.id=b.id` を含む文。`a.id = b.id` のように記号の前後に空白がある文も見つかる |
 
@@ -142,8 +147,8 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 | 入力の例 | 探す文 |
 |---|---|
-| `table:users` | テーブル `users` を使う文。`sales.users` のようにスキーマを付けた名前も含む |
-| `select:users`、`insert:users`、`update:users`、`delete:users` | `users` を読む・行を作る・更新する・削除する文。副問い合わせで読む文も `select:` に含む |
+| `table:users` | テーブル `users` を使う文。`sales.users` のようにスキーマを付けた名前も含む。`FROM ${table}` のようにテーブル名を `${...}` で受け取る文は、呼び出し元が `${...}` に渡す値（[`${...}` に入る値](#-に入る値)）のテーブルを使う文としても探す。`select:` などの操作を付けた条件と CRUD 表も同じ |
+| `select:users`、`insert:users`、`update:users`、`delete:users` | `users` を読む・行を作る・更新する・削除する文。副問い合わせで読む文も `select:` に含む。`ON DUPLICATE KEY UPDATE` や `ON CONFLICT ... DO UPDATE` を書いた INSERT は `update:` にも含む。MERGE は WHEN に書いた操作（UPDATE、INSERT、DELETE）で数える。`SELECT ... INTO new_t` と `CREATE TABLE ... AS SELECT` で作るテーブルは `insert:`、`TRUNCATE`、`DROP TABLE`、`DROP VIEW` のテーブルは `delete:` に含む。`DROP INDEX` の索引の名前はテーブルにしない |
 | `col:email`、`col:users.email` | 列 `email` を参照する文。`col:users.*` は `users` のどれかの列を参照する文。`users.email` のようにテーブルを書くと、`SELECT *` や列を書かない `INSERT` で `users` のすべての列を読み書きする文も含む |
 | `where:users.email`、`join:orders.user_id` | WHERE に `users.email` を書いた文、JOIN の ON か USING に `orders.user_id` を書いた文 |
 | `cond:users.email` | WHERE・JOIN・HAVING のどれかに `users.email` を書いた文 |
@@ -182,12 +187,15 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 - 「?.列」は、どのテーブルの列かが決まらない列（FROM と JOIN にテーブルなどを 2 つ以上書いた SELECT で、テーブルを付けずに書いた列など）
 - 「テーブル.*」は、`SELECT *` や列を書かない `INSERT` で、テーブルのすべての列を読み書きすることを表す。JOIN した文の `SELECT *` はテーブルごとに数え、`COUNT(*)` と EXISTS の中の `SELECT *` は数えない。この行の数を押して足す `selcol:users.*` のような条件は、そのテーブルの列を名前で書いた文にも一致するので、一覧の件数が表の数より多くなることがある
 - 見出しの GROUP は GROUP BY、ORDER は ORDER BY のこと
+- ORDER BY と GROUP BY に SELECT で付けた別名（`SELECT u.name AS n ... ORDER BY n`）や項目の番号（`ORDER BY 2`）を書いたときは、その項目に書いた列（`users.name`）を ORDER BY や GROUP BY の列として数える。UNION などの最後の ORDER BY は、最初の SELECT の項目の名前や別名、番号で何番目の項目かを決め、それぞれの SELECT の同じ番目の項目の列として数える
+- ウィンドウ関数の `OVER (PARTITION BY ... ORDER BY ...)`、`WINDOW w AS (...)`、`STRING_AGG(x, ',' ORDER BY y)` や `WITHIN GROUP (ORDER BY ...)` のような集計関数の中の ORDER BY、`FILTER (WHERE ...)` に書いた列は、その関数を書いた句（多くは SELECT）の列として数える
+- `JOIN ... USING (user_id)` の列は結合する両方のテーブルの列（`users.user_id` と `orders.user_id`）として数える。左に FROM と JOIN でテーブルを 2 つ以上書いたときは、右のテーブルの列と「?.列」にする
 
 たとえば、検索欄を空にしてテーブルの欄に `users` を入れると、`users` のどの列が、いくつの文の WHERE や JOIN に出てくるかが分かります。
 
 ### CSV に出力
 
-一覧の上の「CSV に出力」は表示している一覧に合わせて出力します。SQL の一覧では検索に一致した文を、一覧の並び順で出力します。CRUD 表と列の使われ方の表では、表の上の欄での絞り込みと、見出しで選んだ並び順のまま、表の行をすべて出力します。影響範囲では入口から文までの呼び出しの経路ごとに 1 行を出力します。
+一覧の上の「CSV に出力」は表示している一覧に合わせて出力します。SQL の一覧では検索に一致した文を、一覧の並び順で出力します。CRUD 表と列の使われ方の表では、表の上の欄での絞り込みと、見出しで選んだ並び順のまま、表の行をすべて出力します。影響範囲ではまず入口から文までの呼び出しの経路ごとに 1 行を出力し（区分「入口からの経路」）、そのあとに「文から呼び出し元へ」の木の節ごとに 1 行を出力します（区分「文から呼び出し元へ」）。木の行には文から何段目の呼び出し元か、そのメソッドで呼び出している行、そのメソッドから文までの経路を書きます。「行」の列は、経路の行ではメソッドを宣言した行、木の行では呼び出している行です。
 
 `=`、`+`、`-`、`@` で始まる値は Excel で開いたときに数式として扱われないように、先頭に `'` を付けます。
 
@@ -197,27 +205,102 @@ SQL の中の改行や連続する空白は 1 つの空白として扱うので�
 
 見つけるのは、次の 2 つの書き方です。
 
-- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出しとメソッド参照（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`、`ids.stream().map(userMapper::findById)`）。同じクラスのメソッドが返す mapper からの呼び出し（`getUserMapper().findById(id)`）も含む
-- SqlSession のメソッドに文の id を文字列で渡す呼び出し（`session.selectList("com.example.UserMapper.findAll")`）
+- mapper インターフェースの型の変数、フィールド、引数からのメソッド呼び出しとメソッド参照（`userMapper.findById(id)`、`session.getMapper(UserMapper.class).findById(id)`、`ids.stream().map(userMapper::findById)`）。次の式が返す mapper からの呼び出しも含む
+  - 同じクラスか親クラスのメソッドとフィールド（`getUserMapper().findById(id)`）
+  - ほかのクラスのフィールド、メソッド、レコードの成分、static のメソッドと定数（`holder.userMapper.findById(id)`、`deps.userMapper().findById(id)`、`Mappers.user().findById(id)`）
+  - `List<UserMapper>` の `get(0)` や、`Optional<UserMapper>` の `orElseThrow()` のように、入れ物から取り出した要素
+  - mapper インターフェースの default メソッドから、同じ mapper の文を呼ぶ呼び出しとメソッド参照（`update(m)`、`this.insert(m)`、MyBatis Dynamic SQL の `MyBatis3Utils.selectList(this::selectMany, ...)`）
+- SqlSession のメソッドに文の id を文字列で渡す呼び出し（`session.selectList("com.example.UserMapper.findAll")`）。定数や、宣言で値を入れたローカル変数を `+` でつないだ文の id（`NS + "findAll"`）も読む。`UserMapper.class.getName() + ".findAll"`、`String.format("%s.findAll", NS)`、`String.join`、`StringBuilder` で組み立てた id も読む。`getName()` と `getTypeName()` は、MyBatis の namespace と同じく、クラスの中のインターフェースを `$` でつないだ名前（`com.example.Outer$InnerMapper`）にする。条件演算子で選ぶ id は、両方の id を呼び出すものとする。namespace を省いた id（`session.selectList("findAll")`）は、MyBatis と同じく、その id の文が読み込んだ mapper の中に 1 つだけのときに結び付ける
+  - 引数の文字列を文の id として SqlSession に渡すメソッド（`public List<?> list(String id, Object p) { return session.selectList(id, p); }` のような共通の DAO）を呼ぶ呼び出しも、SqlSession の呼び出しと同じに読む（`commonDao.list("com.example.UserMapper.findAll", p)`）。そのメソッドをさらに包んだメソッドも 5 段まで読む
+  - id の前に namespace を付けて渡す DAO（`session.selectList(namespace + "." + id, p)`）では、呼び出した DAO の型から namespace の値を探し、その mapper の文の呼び出しにする（`orderDao.list("findByUser", p)` なら `OrderMapper.findByUser`）。namespace の値として読むのは、フィールドの初期値、子クラスが `super(session, "com.example.OrderMapper")` や `super(session, OrderMapper.class.getName())` で渡す値、子クラスが `super(OrderMapper.class)` で渡した型を親クラスが `mapper.getName()` で namespace にする値、子クラスのメソッドが返す値（`protected String namespace() { return "com.example.OrderMapper"; }`）、定数。id を組み立てる同じクラスのメソッド（`session.selectList(statement(id), p)` の `statement(id)` が `namespace() + "." + id` を返す）も読む。`JdbcTemplate` や Hibernate の `Session` のように、import から MyBatis ではないと分かる型の同じ名前のメソッド（`update` など）に渡すメソッドは、共通の DAO としない
+  - namespace の値が決まらないとき（親クラスの型の変数 `BaseDao dao` からの呼び出しや、setter や設定ファイルで namespace を入れる DAO）は、漏れを防ぐため、その id で終わる文をすべて呼び出し先の候補にし、「namespace 不明」の印を付ける。印の付いた呼び出しはその文を呼ぶとは限らない。`called:no` の絞り込みでは印の付いた呼び出しも呼び出しとして数える
 
-型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。型を書かないラムダの引数は、`mappers.forEach(m -> m.findById(1))` の `List<UserMapper> mappers` のように、変数の型引数の型にします。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。親クラスで宣言したフィールドは親クラスの宣言から型を決めます。親クラスが読み込んだフォルダの外にあるときは、`userMapper` のような名前から `UserMapper` と推定します。リフレクションや、id を組み立てて渡す呼び出しは見つけられないので、`called:no` の文が使われていないとは限りません。
+型を厳密には調べず、変数を宣言した型の名前と import から mapper を決めます。`var` で宣言した変数の型は、`getMapper(UserMapper.class)` や Spring の `getBean(UserMapper.class)` の引数から決めます。`var m = userMapper;` のようにほかの変数やフィールドを入れた変数はその変数の宣言の型にし、`for (var m : mappers)` の `m` は `mappers` の型引数か配列の要素の型にします。`o instanceof UserMapper m` や `case UserMapper m ->` のパターンの変数は書いた型にし、配列の要素（`mappers[0]`）は配列の要素の型、条件演算子（`(admin ? adminMapper : userMapper)`）は型の分かる方の型にします。型を書かないラムダの引数は、`mappers.forEach(m -> m.findById(1))` の `List<UserMapper> mappers` のように、変数の型引数の型にします。`Consumer<UserMapper> c = m -> ...` のように関数型の変数に入れるラムダと、`execute(UserMapper.class, m -> ...)` のように型の `.class` と一緒にメソッドに渡すラムダも、その型にします。MyBatis-Plus の `ServiceImpl<UserMapper, User>` のように、親クラスの型引数に mapper を 1 つ書いたクラスでは、宣言の見えない `baseMapper` や `getBaseMapper()` からの呼び出しを、その mapper の呼び出しとします。mapper と同じ名前のほかのクラス（MapStruct の `UserMapper` など）を import しているファイルの呼び出しは数えません。mapper インターフェースを継承したインターフェース（`interface UserMapper extends BaseMapper<User>`）からの呼び出しは、MyBatis と同じく継承元の文を呼ぶものとして数えます。逆に、継承元のインターフェースの型の変数（`BaseMapper<?> m` の `m.findById(id)`）や継承元の default メソッドからの呼び出しは、MyBatis が実行時の mapper の namespace から文を探すので、継承元を継承した mapper のうち同じ id の文を持つものすべての呼び出しとして数えます。型変数で宣言した変数（`class AbstractCrudService<M extends BaseMapper<T>, T>` の `M mapper`、`<M extends BaseMapper<?>> void f(M m)` の `m`）も同じに数え、子クラスが型引数を書いていれば（`class ItemService extends AbstractCrudService<ItemMapper, Item>`）、その型引数の mapper だけの呼び出しにします。親クラスで宣言したフィールドは親クラスの宣言から型を決めます。親クラスが読み込んだフォルダの外にあるときは、`userMapper` のような名前から `UserMapper` と推定します。リフレクションや、メソッドの戻り値から id を組み立てて渡す呼び出し（`session.selectList(idOf(type))`）は見つけられないので、`called:no` の文が使われていないとは限りません。
 
 resultMap に書いたネストした select（`<association select="...">`、`<collection select="...">`、`<discriminator>` の `<case select="...">`、`<constructor>` の `<arg select="...">`、Java の `@One(select = ...)`、`@Many(select = ...)`、`@Arg(select = ...)`）で実行する文には、その resultMap を使う文の呼び出し元も表示します。`extends` で継承した resultMap と、`<association resultMap="...">` や Java の `@Many(resultMap = ...)` のように入れ子にした resultMap の中の select も読みます。resultMap を使う文とは、`resultMap` 属性か Java の `@ResultMap` でその resultMap を指定した文のことです（Java の `@Results(id = "...")` で名前を付けた resultMap を含む）。この呼び出し元には、コードが呼ぶ文を「UserMapper.findUserWithRoles（resultMap）」のような印で添えます。`called:no` の絞り込みでも、この呼び出し元を数えます。
+
+ここまでの書き方で見つけた呼び出しに加えて、影響範囲と同じ呼び出しの木で見つけた呼び出しも表示します。呼び出し元の検索と呼び出しの木は型の決め方が少し違うので、呼び出しの木だけが見つける呼び出しもあります。そのため、詳細の呼び出し元は「呼び出しの流れ」のタブや影響範囲の「文から呼び出し元へ」の 1 段目と同じになります。文を選んだときに呼び出しの木ができていなければ作り始め、作り終えたら呼び出し元に足します。`called:no` の絞り込みでは呼び出しの木で見つけた呼び出しを数えません。
+
+### 呼び出しの流れ
+
+右の欄の「呼び出しの流れ」のタブでは、一覧で選んだ文を呼び出しているメソッドのコードを表示します。その下に、そのメソッドの呼び出し元のコード、さらにその呼び出し元のコードと、呼び出し元をさかのぼりながら並べます。影響範囲の画面はメソッドの名前で経路をたどるのに対して、このタブでは経路の上のメソッドのコードを続けて読めます。詳細の「呼び出し元」の下のリンクからも開けます。このタブを開いたまま一覧で別の文を選ぶと、その文について表示し直します。
+
+- 上に、文を呼び出している所を並べる。押した所から、呼び出し元をさかのぼる
+- いちばん上の行に、開いた段を入口から文までの順に「CrudController.show → AbstractCrudService.get → UserMapper.findById」のように並べる。この行はスクロールしても上に残り、名前を押すとその段に移る。さらに上に呼び出し元があって開いていないときは、行の先頭に「…」を出す
+- 段ごとに、メソッドの全体を色付けして表示し、上の段のメソッド（1 段目では文）を呼んでいる行に印を付け、呼んでいるメソッドや文の名前に色を付ける。300 行を超えるメソッドは呼び出しの行の前後だけを表示する
+- 段の下に呼び出し元の候補を並べる。押した候補のメソッドを、次の段に表示する。呼び出し元が 1 つだけのときは、続けて次の段を開く（20 段まで）。すでに開いたメソッドの候補には「（くり返し）」と書く
+- API などの入口のメソッドでは入口の種類とパスを表示する。呼び出し元の見つからない private のメソッドには、影響範囲と同じ「private」の印を付ける
+- メソッドの名前を押すと、右の欄の「ソース」のタブにそのメソッドを表示する。右上のファイル名と行を押すと、その行を表示する
+
+呼び出し元は影響範囲と同じ解析で探すので、実装が複数あるインターフェースからの呼び出しには「実装 2 個」のような印を付けます。はじめて開くときは、Java のソースの解析に時間がかかります。1 つのメソッドについて並べる呼び出し元の候補は 100 個までです。
+
+### `${...}` に入る値
+
+SQL に `${...}` が残った文では、mapper のメソッドの呼び出し元が渡す値をソースから読み取り、文の一覧と詳細の欄に表示します。テーブル名や並べ替えの列を `${...}` で受け取る mapper で、どの値が入るかを調べるときに使います。
+
+- 文の一覧: 行の下に `${table} = sales | sales_archive` のような札を出す。札を押すと、詳細の欄の「${...} の値」に移る。値の決まらない呼び出し元もあるときは「不明あり」を添え、どの呼び出し元でも値が決まらなければ「不明」と出す
+- 詳細の欄の「${...} の値」: 変数ごとに、値を受け取る mapper のメソッドの引数と、呼び出し元ごとの値を並べる。行を押すと、ソースのタブでその呼び出しを表示する。定数を渡している行には定数を宣言した行に移るボタンを出す。値が決まらない行にはその理由を出す
+- 呼び出し元をさかのぼる: 呼び出し元のメソッドが自分の引数をそのまま渡しているときは、「呼び出し元をさかのぼる」を押すと、そのメソッドの呼び出し元が渡す値を表示する。押すたびに 1 段ずつさかのぼる。呼び出し元の無いメソッドが API などの入口なら、そのことを表示する
+- 文の一覧の札には 6 段までさかのぼって見つけた値も含める。さかのぼるときは影響範囲と同じ呼び出しの木を使う。木を作り終えるまでは札の横に「さかのぼり中…」と出す
+- `<select>${sql}</select>` のように SQL の全体を `${...}` で受け取る文は、呼び出し元が渡す SQL（文字列や定数で値が決まるもの）から、文のテーブルと列を取り出す。検索とテーブルの絞り込みもその SQL で行い、そのことを詳細の「注意」に書く。値の決まらない呼び出し元が渡す SQL は含まない
+
+`${名前}` と mapper のメソッドの引数は MyBatis と同じ規則で結び付けます。
+
+- `@Param` を付けた引数は `@Param` の名前で、付けない引数は引数名（`-parameters` を付けてコンパイルしたときの名前）で結び付ける。`param1`、`param2` … の名前でも結び付ける
+- `@Param` を付けない引数が 1 つだけで、その型が `String` や数のような値の型なら、`${...}` の名前に関係なくその引数の値を使う。SqlSession のメソッドに文の id と一緒に渡す値も同じ
+- Provider の文で、Provider のメソッドの引数が `${式}` として残ったものは、Provider のメソッドの引数の名前（`@Param` の名前か引数名）で、mapper のメソッドの引数に結び付ける
+
+値として読むのは、次の式です。推測はしないので、ここに無い式は「値が決まらない」と表示します。
+
+- 文字列、数、真偽値のリテラル。`null` は、MyBatis と同じく空の文字列になる
+- `final` のフィールドの定数（同じクラス、ほかのクラス、static import、インターフェースの定数）と、enum の定数
+- それらを `+` でつないだ式、`toUpperCase()` などの文字列のメソッド、`String.format`（書式の `%s` と `%d`）、enum の `name()`。enum の型の変数の `kind.name()` はその enum のすべての定数を値の候補にする
+- 条件演算子（`条件 ? a : b`）と switch 式。すべての値が決まるときは、すべてを値の候補にする
+- ローカル変数。呼び出しの前に必ず通るところで最後に入れた値を使い、そのあとに `if` などの中で入れた値も候補にする（`if` と `else` で入れたなら両方）。`+=` などで値を足す変数は値が決まらないとする
+- 同じクラスの `private`、`static`、`final` のメソッドの戻り値。`return` に書いた値がすべて決まるときは、すべてを値の候補にする
+
+Map や Entity を渡すときは、`${orderBy}` に Map のキー `orderBy` の値を、`${sortColumn}` や `${cond.sortColumn}` に Entity のプロパティ `sortColumn` の値を使います。値は mapper を呼ぶメソッドの中で入れたものを読みます。
+
+- `Map.of("orderBy", "name")`、`Map.ofEntries(...)`、`Collections.singletonMap(...)` で作った Map
+- builder で作った Entity（`Cond.builder().sortColumn("name").build()`）
+- ローカル変数か引数の Map や Entity に、mapper を呼ぶ前に `put` や setter（`setSortColumn("name")`）で入れた値。mapper の呼び出しを囲むブロックの中で入れた値は、最後に入れたものを使い、そのあとに `if` やループの中で入れた値も候補にする。ループの中で mapper を呼ぶときは、呼び出しのあとで同じループの中で入れた値も候補にする
+- 囲むブロックの中で 1 度も入れていなければ、入れなかったときの値も候補にする。入れなかったときの値は、`new HashMap<>()` なら空の文字列、`new Cond()` ならそのクラスのフィールドの初期値（初期値を書いていなければ空の文字列）
+
+次のときは、値が決まらないとします。
+
+- その変数をほかのメソッドやコンストラクターに渡している。変数に値を入れ直している
+- `putAll` や `remove` で Map を変えている。キーが変数の `put` を使っている
+- Entity の getter がフィールドの値をそのまま返さない。setter が引数をそのままフィールドに入れない（MyBatis は値を getter で読むので、getter で値を変えると SQL に入る値も変わる）
+- 入れなかったときの値を使うのに、そのクラスか親のクラスに、中身のある引数の無いコンストラクターか、初期化ブロックがある
+
+キーやプロパティの中の、さらに中の値（`${address.city}`、`${cond.address.city}`）は値をたどりません。
+
+ほかのクラスのメソッドと、子クラスで上書きできるメソッドの戻り値、`final` でないフィールド、メソッド参照での呼び出しは、値をたどりません。
 
 ### 影響範囲
 
 一覧の上の「影響範囲」を押すと、検索に一致した文を呼び出している Java のメソッドから、呼び出し元を入口までさかのぼった結果を表示します。テーブルや列を変えるときに、影響する API や処理を調べるのに使います。たとえば検索欄に `update:users` と書くと、`users` を更新する文から、その文を使う API までの経路が分かります。
 
-- 入口は API（`@GetMapping` などを付けたメソッド。クラスの `@RequestMapping` のパスとつないで表示する）、定期実行（`@Scheduled`）、イベント（`@EventListener`、`@KafkaListener` など）、`main`、テスト（`@Test` など）。テストは「テストも入口にする」を選んだときだけ表示する
+- 入口は次のメソッド。テストは「テストも入口にする」を選んだときだけ表示する
+  - API: `@GetMapping` などを付けたメソッド（クラスの `@RequestMapping` のパスとつないで表示する）、JAX-RS の `@GET` などを付けたメソッド（クラスとメソッドの `@Path` をつなぐ）、サーブレットの `doGet` など
+  - 定期実行: `@Scheduled`、Quartz のジョブの `execute(JobExecutionContext)`
+  - バッチ: Spring Batch の `Tasklet` の `execute`、`ItemReader`、`ItemProcessor`、`ItemWriter` の `read`、`process`、`write`
+  - イベント: `@EventListener`、`@KafkaListener` など
+  - 起動時: `@PostConstruct`、`CommandLineRunner` と `ApplicationRunner` の `run`、`InitializingBean` の `afterPropertiesSet`
+  - `main`、テスト（`@Test` など）
 - 入口を開くと、入口から文までの呼び出しの経路を表示する。経路は文ごとにいちばん短いものを 1 つ表示する。メソッドを押すと、右の欄の「ソース」のタブにそのファイルを表示する。文を押すと、その文を右の欄の「SQL」のタブに表示する
+- 経路の右の「コードを読む」を押すと、その経路のメソッドのコードを、右の欄の「呼び出しの流れ」のタブに、文に近いメソッドから順に並べる。呼び出し元が 2 つ以上あるメソッドでも、経路のメソッドを選んで開く
 - 「呼び出し元が見つからないメソッド」には、さかのぼった先で呼び出し元が見つからないメソッドを表示する。JSP やほかのモジュールから呼ぶメソッド、リフレクションで呼ぶメソッドなどがここに入る
+- 「呼び出し元が見つからないメソッド」のうち、private のメソッドには「private」の印を付け、見出しに「うち private 2」のようにその数を書く。private のメソッドは同じクラスの中からしか呼べないので、呼び出し元が見つからなければ、使われていない可能性が高い。ただし、直列化の `readObject` のように JVM が呼ぶメソッドや、フレームワークがアノテーションを見てリフレクションで呼ぶメソッドは、コードに呼び出しが無くても呼ばれる。Markdown ではメソッドの名前のあとに、CSV では入口の種類の列に「private」と書く（CSV の「文から呼び出し元へ」の行では、印の列に書く）
 - 「文から呼び出し元へ」では文から 1 段ずつ呼び出し元を開いてたどれる
-- 「Markdown をコピー」を押すと、入口と経路を Markdown でコピーする。Issue やレビューのコメントに貼れる
+- 「Markdown をコピー」を押すと、入口と経路を Markdown でコピーする。「文から呼び出し元へ」の木も入れ子のリストにして入れる。Issue やレビューのコメントに貼れる
+- Markdown と CSV の「文から呼び出し元へ」では、1 つの文の木に同じメソッドが 2 回目に出てきたときは、そのメソッドの呼び出し元を書かずに「呼び出し元は上と同じ」と書く。行の数は Markdown では 3,000 行まで、CSV では 100,000 行までにする
 
 呼び出し先は「呼び出し元」と同じく、型を厳密には調べず、変数を宣言した型の名前と import から決めます。そのうえで、次のようにたどります。
 
 - インターフェースや親クラスの型の変数からの呼び出しを、実装したクラスや子クラスのメソッドの呼び出しにも数える（`UserService` の変数から `UserServiceImpl` のメソッドへ）。子クラスが親クラスから受け継いだメソッドも数える（`class ItemService extends AbstractCrudService implements CrudService` なら、`CrudService` の変数から `AbstractCrudService` のメソッドへ）。Java と同じく、親クラスのメソッドはインターフェースの default メソッドより先に動き、default メソッドが複数あるときは、ほかの候補のインターフェースを継承した、より具体的なインターフェースのものが動くものとする
 - 親クラスで宣言したフィールドの型と、親クラスのメソッドもたどる
+- static import したメソッドの呼び出し（`import static com.example.Util.touch;` のあとの `touch(...)`）は、Java と同じく、呼び出したクラスとその親クラスに同じ名前のメソッドが無いときに、import したクラスのメソッドの呼び出しにする
 - Spring が Bean を入れるフィールドからの呼び出しは、Spring と同じ順に Bean を選び、その Bean のクラスで動くメソッドだけを呼ぶものとして数える。Bean を入れるフィールドとして見るのは、`@Autowired`、`@Inject`、`@Resource` を付けたフィールドと、Bean のクラスの、static でなく初期値を書いていないフィールド（コンストラクターで受け取るフィールドなど）。コンストラクターの引数を `this.target = mailNotifier;` のように別の名前のフィールドに入れるときは、引数に付けた `@Qualifier` と引数の名前を、そのフィールドの Bean を選ぶのに使う。`@Autowired` などを付けた setter で受け取るフィールドも同じに扱う。Bean ではないクラスのフィールドには、Bean ではない実装も入りうるので、すべての実装を数える
 - Bean を選ぶ順は `@Qualifier`、`@Named`、`@Resource` に書いた名前、型の Bean が 1 つだけのときのその Bean、`@Primary` の Bean、フィールドの名前と同じ名前の Bean。名前を書かない `@Resource` はフィールドの名前と同じ名前の Bean を選び、その名前の Bean が無ければ型で選ぶ。Bean として見るのは、次のクラス。型の Bean が 1 つも見つからないときは、すべての実装を数える
   - `@Service` や `@Component` などを付けたクラスと、それらを付けたアノテーション（`@Service` を付けた `@UseCase` など）を付けたクラス
@@ -229,12 +312,15 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 - resultMap のネストした select で実行する文は、その resultMap を使う文と同じ経路でたどり、経路に「UserMapper.findUserWithRoles（resultMap）」のような印を付ける。Markdown と CSV の経路では文の手前に「→ コードが呼ぶ文の id（resultMap）」を書く
 - `publishEvent(new OrderCreated())` のように発行したイベントは、そのクラスか親クラスを受け取るメソッド（`@EventListener`、`@TransactionalEventListener`、`ApplicationListener` の `onApplicationEvent`）を、発行した場所から呼ぶものとする。イベントを受け取るメソッドは入口としても表示する。イベントのクラスがフォルダの中に無いときと、変数の型からイベントのクラスが分からないときは、受け取るメソッドを呼ぶものとはしない
 - インターフェースや親クラスの型からの呼び出しのうち、実際に動くメソッドの候補が 2 個以上あるものには「実装 2 個」のような印を付ける。印の付いた呼び出しは、そのメソッドを呼ぶとは限らない。Markdown と CSV の経路には「→（実装 2 個）」と書く
+- 呼び出し元の検索で「namespace 不明」の印を付けた呼び出し（[呼び出し元](#呼び出し元)）は、経路と「文から呼び出し元へ」にも同じ印を付ける。Markdown と CSV の経路には「→（namespace 不明）」と書く
 - ラムダや無名クラスの中の呼び出しは、それを書いたメソッドからの呼び出しにする。型を書かないラムダの引数は、`notifiers.forEach(n -> n.send())` の `List<NotifyService> notifiers` のように、変数の型引数から型を決める（`stream()` や `filter(...)` をつないだ式と、Map の `forEach((k, v) -> ...)`、`values()`、`keySet()` を含む）。型が分からない引数からの呼び出しはたどらない
 - `new` で書いたコンストラクターの呼び出しと、`this(...)`、`super(...)` もたどる。`super.find()` は親クラスのメソッドだけを呼ぶものとして数える
-- インターフェースのメソッドに付けたマッピング（OpenAPI Generator で作るインターフェースなど）は、実装したメソッドの入口にする。`@FeignClient` を付けたインターフェースのマッピングは入口にしない
-- API のパスの先頭にはメソッドを動かすコントローラーの `@RequestMapping` のパスを付ける。共通のコントローラーの抽象クラスに書いたマッピングは、それを継承したコントローラーごとのパスを並べる（`GET /items/{id}, /orders/{id}`）
+- インターフェースのメソッドに付けたマッピング（OpenAPI Generator で作るインターフェースなど）は、実装したメソッドの入口にする。`@FeignClient` を付けたインターフェースのマッピングは入口にしない。Retrofit の `@GET("users")` のように値を書いた `@GET` も、API を呼ぶ側のものなので入口にしない
+- API のパスの先頭にはメソッドを動かすコントローラーの `@RequestMapping`（JAX-RS では `@Path`）のパスを付ける。共通のコントローラーの抽象クラスに書いたマッピングは、それを継承したコントローラーごとのパスを並べる（`GET /items/{id}, /orders/{id}`）
 - 呼び出し先のメソッドは名前と引数の数で決める。引数の数が同じオーバーロードは区別しない
-- フィールドの初期値や初期化ブロックの中の呼び出し、AOP の設定で差し替えた実装、親クラスの型引数で型が決まるフィールド（`class BaseService<M> { protected M mapper; }`）からの呼び出しはたどらない。`@Profile` や `@Conditional` で切り替える Bean はどれも Bean として数える。型引数（`Repository<User>` と `Repository<Order>`）では Bean を区別しない
+- 型変数で宣言した変数（`class BaseCtl<S extends Svc>` の `S service`）からの呼び出しは、子クラスが書いた型引数（`class ACtl extends BaseCtl<ASvc>` の `ASvc`）のメソッドの呼び出しにする。型引数を書いた子クラスが無い型変数と、メソッドの型変数（`<T extends Svc> void f(T t)`）は、上限の型（`Svc`）の変数と同じにたどる
+- フィールドの初期値と初期化ブロックの中の呼び出しもたどる。static でないものは `new` でそのクラスを作る呼び出しから呼ぶものとする。static のものは「クラスの名前（static の初期化）」という名前の、呼び出し元の無いメソッドにする。ラムダかメソッド参照を入れたフィールド（`Runnable task = () -> ...;`）は「クラス.フィールド（フィールドのラムダ）」というメソッドにし、同じクラスかその外側のクラスでそのフィールドを書いたところ（`task.run()`、`executor.submit(task)`、`return task;`）から呼ぶものとする。そのフィールドを書いたところが同じファイルに無ければ、ほかのフィールドの初期値と同じく `new` から呼ぶものとする。呼び出し元の一覧ではフィールドの初期値の中の呼び出しを「クラス.フィールド」と表示する。レコードのコンパクトコンストラクターと、enum の定数ごとに書いたメソッドの中の呼び出しもたどる
+- AOP の設定で差し替えた実装はたどらない。`@Profile` や `@Conditional` で切り替える Bean はどれも Bean として数える。型引数（`Repository<User>` と `Repository<Order>`）では Bean を区別しない
 
 はじめて影響範囲を表示するときに、読み込んだフォルダの Java のソースをすべて解析します。Java のファイルが 3,600 個のプロジェクトで試したときは、5 秒ほどかかりました。調べる文はファイルの順に 500 件までです。さかのぼる深さは 15 段までで、1 つの文からたどるメソッドは 3,000 個までです。
 
@@ -244,7 +330,7 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 
 1. 条件の行で、列で絞り込むかテーブルで絞り込むかを選ぶ
 2. テーブルと列を入れる。入力欄には読み込んだ文に出てくるテーブルと列が候補として出る。列を空欄にすると、そのテーブルのどれかの列を探す。読み込んだ文に出てこない名前を入れると、そのことを知らせる
-3. 列なら、列を書いた句（WHERE、SELECT、SET など）を選ぶ。2 つ以上選ぶと、そのどれかに書いた文を探す。選ばなければ、どこに書いた列でも探す。テーブルなら、操作（SELECT・INSERT・UPDATE・DELETE）を選ぶ。SELECT には副問い合わせで読む文も、INSERT と UPDATE には MERGE も、DELETE には TRUNCATE も含む
+3. 列なら、列を書いた句（WHERE、SELECT、SET など）を選ぶ。2 つ以上選ぶと、そのどれかに書いた文を探す。選ばなければ、どこに書いた列でも探す。テーブルなら、操作（SELECT・INSERT・UPDATE・DELETE）を選ぶ。SELECT には副問い合わせで読む文も、UPDATE には `ON DUPLICATE KEY UPDATE` や `ON CONFLICT ... DO UPDATE` を書いた INSERT も、DELETE には TRUNCATE も含む。MERGE は WHEN に書いた操作で数える
 4. その条件に合う文を結果から除くときは、「合う文を除く」を選ぶ
 5. 条件を増やすときは「＋ 条件を足す」を押す。行ごとに、その条件の説明と、その条件だけで当てはまる文の数が出る。ダイアログの下には、すべての条件に合う文の数が出る
 6. 「この条件で検索」を押す。検索欄のテーブルと列の条件を、組み立てた条件に置き換えて探す。検索語と、`source:` のようなほかの条件は検索欄に残す
@@ -258,7 +344,7 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 - SQL を書いたファイルとフォルダの右の数は、検索に一致した文の数。一致した文の無いファイルは薄く表示する。「SQL のあるファイルだけ」を選ぶと SQL の無いファイルを隠し、「一致のあるファイルだけ」を選ぶと一致した文の無いファイルを隠す
 - SQL を書いたファイルを押すと、「SQL」のタブにファイルの全体を表示し、ファイルの中の検索に一致した最初の文を選ぶ。SQL の無いファイルを押すと、「ソース」のタブにファイルを表示する
 - フォルダを押すたびに、開いた状態と閉じた状態が切り替わる。中のファイルが無く、フォルダが 1 つだけのフォルダは、`com/example` のように 1 行にまとめる
-- SQL を書いたファイルとフォルダの行にマウスを乗せると出る「絞り込む」を押すと、そのファイルか、そのフォルダの下のファイルの文だけを一覧に出す（`file:` の条件を検索欄に足す）
+- SQL を書いたファイルとフォルダの行にマウスを乗せると、文の数の代わりに、じょうごの形の絞り込むボタンが出る。押すと、そのファイルか、そのフォルダの下のファイルの文だけを一覧に出す（`file:` の条件を検索欄に足す）
 - 上の入力欄にファイル名の一部を入れると、名前で絞り込む。絞り込んでいるあいだは、フォルダをすべて開いて表示し、開け閉めはできない
 - キーボードでは ↑ ↓ で行を移り、→ ← でフォルダを開け閉めし、Enter で押したときと同じようにファイルを表示する
 
@@ -267,6 +353,7 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 右の欄の「SQL」のタブに、一覧で選んだ文の詳細を表示します。
 
 - 構文解析: 解析できたか、文が使うテーブルと操作、参照する列と列を書いた句を表示する。テーブルや列を押すと、それを使う文に絞り込む。句の札（WHERE など）を押すと、その句にその列を書いた文に絞り込む。`<choose>` のある文は分岐ごとに SQL を作って解析する
+- ${...} の値: SQL に残った `${...}` に、呼び出し元が渡す値を表示する（[`${...}` に入る値](#-に入る値)）
 - 注意: Provider から推定した SQL であることや、`lang` 属性の指定などを表示する
 - 展開した SQL / 元の XML（元の Java）: Provider の文では mapper のメソッドのあとに Provider のメソッドのソースを続けて、それぞれのファイルの行番号で表示する
 - ファイル全体: 文を書いたファイルの全体を表示する。ファイルの中の文ごとに、先頭に種類と id を書いた行を入れ、押すとその文を選ぶ。選んでいる文の行には色を付ける。4 MB を超えるファイルは表示しない
@@ -278,7 +365,7 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 
 ### ソースのタブ
 
-呼び出し元か影響範囲のメソッドを押すと、右の欄の「ソース」のタブにそのファイルを色付けして表示し、その行に移ります。ファイルの一覧で SQL の無いファイルを押したときも、このタブに表示します。一覧で文を選ぶと「SQL」のタブに切り替わり、「ソース」のタブを押すと、前に表示していたファイルの同じ場所に戻ります。
+呼び出し元か影響範囲のメソッドを押すと、右の欄の「ソース」のタブにそのファイルを色付けして表示し、その行に移ります。ファイルの一覧で SQL の無いファイルを押したときも、このタブに表示します。タブには表示しているファイルの名前を出します。このタブは一覧で選んだ文とは連動しないので、選んだ文とは別のファイルを表示していることがあります。Java のソースではキーワード、型、メソッドの宣言と呼び出し、定数、アノテーション、Javadoc のタグ、文字列の中のエスケープを色分けします。SQL を書いた文字列（大文字の SELECT や WHERE などを含む文字列）では、SQL の語と `#{...}`、`${...}` にも色を付けます。一覧で文を選ぶと「SQL」のタブ（「呼び出しの流れ」のタブを表示していれば、そのタブ）に切り替わり、「ソース」のタブを押すと、前に表示していたファイルの同じ場所に戻ります。
 
 - 語を押すと、ファイルの中の同じ語に色を付け、下の欄にその語が出てくる行と定義の候補を並べる。行の一覧では、変数、引数、メソッドなどを宣言した行に「宣言」、値を代入した行に「代入」の印を付ける。行を押すと、その行に移る
 - 定義の候補はメソッドの呼び出しなら呼び出し先のメソッド、クラスの名前ならそのクラスの宣言。インターフェースや親クラスの型の変数からの呼び出しでは、実装したクラスや子クラスのメソッドも並べる。呼び出し先が分からないときは、同じ名前のメソッドをすべて並べる。mapper のメソッドには、そのメソッドの文も並べ、文を押すと「SQL」のタブにその文を表示する
@@ -313,6 +400,10 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 
 コマンドが PATH に無いときは、実行ファイルを `"C:\Program Files\Notepad++\notepad++.exe"` のように絶対パスで書きます。
 
+### `${...}` の値をたどる設定
+
+「設定」の「SQL に残った `${...}` の値を、呼び出し元からたどる」で、`${...}` に入る値を調べるかどうかを選べます。既定では調べます。呼び出し元をさかのぼるための呼び出しの木は、すべての Java のソースを解析して作るので、大きなプロジェクトでは時間とメモリを使います。読み込みや画面が重いときは外してください。外すと、読み込みのときに値を調べず、呼び出しの木も作りません（影響範囲を表示したときは作ります）。呼び出しの木を作るまでは、詳細の呼び出し元にも呼び出しの木で見つけた呼び出しを足しません。変えた設定は次に読み込んだときから使います。
+
 ### 警告
 
 読み込めなかったファイル、参照先が見つからない include、resultMap の `select` に書いた文が見つからないもの、重複した id（同じ databaseId のもの）、MyBatis で実行するとエラーになる書き方（`<script>` の中の `<include>`、MyBatis の知らない要素、DOCTYPE や namespace の無い mapper XML など）、意図した SQL にならない書き方（`<where>` の中で `1AND` のように語がつながるところ、取り除かれない `AND(` など）があると、右上に「警告」と件数が出ます。押すと一覧を確認できます。
@@ -323,20 +414,28 @@ resultMap に書いたネストした select（`<association select="...">`、`<
 .\cli.bat C:\work\app --word update:users
 ```
 
-一致した文と、そのテーブル、展開した SQL を表示します。オプションの一覧は `cli.bat` を引数なしで実行すると表示されます。Java を探す順は `start.bat` と同じです。
+一致した文と、そのテーブル、展開した SQL を表示します。オプションの一覧は `cli.bat` を引数なしで実行すると表示されます。Java を探す順は `start.bat` と同じです。コマンドラインも画面の既定と同じく `${...}` に入る値を呼び出し元から読むので、`table:sales` で `FROM ${table}` の文も探せます。
 
 ## 制限
 
 - 実行時のパラメータは分からないので、表示と検索に使う SQL は、動的 SQL のすべての分岐をつなげて展開する。そのため、`<choose>` を含む文などはそのままでは実行できない SQL になる。構文解析では `<choose>` の分岐ごとに SQL を作る（6 通りまで）。`<choose>` を使わずに、同時には真にならない `<if>` を並べた文（`test="sort == 'asc'"` と `test="sort == 'desc'"`、`test="x != null"` と `test="x == null"` など）も、`<if>` を 1 つずつ選んで構文解析する。同時には真にならないと見分けるのは、test が `==`、`!=`、`.equals(...)`、`!` で `null` や文字列と比べる形か、それらを `and` でつないだ形のときだけ
 - `<foreach>` は 1 回分だけ展開する
-- `#{...}` と、値の分からない `${...}` は、そのまま残す。構文解析では `${...}` をテーブル名や列名の位置の値として扱う
-- Provider の SQL はソースから推定したもの。実行時の条件で句が変わる SQL や、ほかのクラスのメソッドで組み立てる SQL は、実際と違うことがある
-- テーブルと列は、構文解析の結果から取り出す。構文解析できない SQL は FROM / JOIN / INTO / UPDATE の直後の名前からテーブルを推定し、一覧に「推定」と表示する。列と句は取り出さない。SQL が空の文には「推定」を表示しない
+- `#{...}` と、値の分からない `${...}` は、そのまま残す。構文解析では `${...}` をテーブル名や列名の位置の値として扱う。MyBatis Generator の `${criterion.condition} #{criterion.value}` のように、`${...}` のすぐあとに値を書いたところは、`${...}` に列と演算子（`name =` など）が入るものとして読む。この `${...}` は列の使われ方の表に `users.${criterion.condition}` のような列として出る
+- `${...}` に入る値として表示するのは、見つけた呼び出し元が渡す値だけ。リフレクションのように、呼び出し元として見つけられない呼び出しの値は含まない。さかのぼって見つけた値には、インターフェースの実装が複数あるときのように、実際にはこの文まで届かない値が混じることがある
+- テーブルの検索と CRUD 表で `${...}` の代わりに使うのは、mapper を呼ぶ行で値が決まるもの（文字列や定数）だけ。呼び出し元の引数をそのまま渡す呼び出しで、さかのぼって見つけた値は使わない。共通の DAO を通して SqlSession に渡す値も読まない
+- Provider の SQL はソースから推定したもの。実行時の条件で句が変わる SQL や、変数に入れたオブジェクトのメソッドで組み立てる SQL は、実際と違うことがある
+- テーブルと列は、構文解析の結果から取り出す。構文解析できない SQL は FROM / JOIN / INTO / UPDATE / DROP TABLE / TRUNCATE の直後の名前からテーブルを推定し、一覧に「推定」と表示する。コメント（`--` と `/* */`）と文字列（`'...'`）の中の語は使わない。列と句は取り出さない。SQL が空の文には「推定」を表示しない。推定した操作は名前の直前の語で決める。`INTO` の直後は行を作る（`MERGE INTO` の直後は行を作り、更新もする）、`UPDATE` の直後は更新する、`DELETE FROM`、`DROP TABLE`、`TRUNCATE` の直後は削除するテーブルにし、ほかは読むテーブルにする（Oracle の `INSERT ALL INTO a ... INTO b ...` は a も b も行を作るテーブルになる）。`WITH d AS (...)` で付けた名前はテーブルにしない。直前の語から書き込み先が 1 つも決まらないときは、最初のテーブルを文の種類（`<insert>` や `<update>`）の操作にする
+- SQL Server の角かっこの名前（`[dbo].[Users]`）は、PostgreSQL の配列の添え字（`tags[1]`）と区別するため、ふつうに構文解析できなかったときだけ名前として読み直す。SQL Server の `OUTPUT inserted.id` と MySQL の `LOCK IN SHARE MODE` は、構文解析できなかったときに取り除いて読み直す。これらの句に書いた列は数えない
 - テーブルを付けずに書いた列は、その列を書いた SELECT（副問い合わせ）の FROM と JOIN に書いたものがテーブル 1 つだけのとき、そのテーブルの列とする。2 つ以上書いたときは「?.列」になり、`where:users.email` のようにテーブルを付けた条件には一致しない（`where:email` なら一致する）。UPDATE の SET の左辺は、FROM にほかのテーブルを書いても、更新するテーブルの列とする（MySQL の `UPDATE a JOIN b SET ...` は、b の列も更新できるので除く）
 - FROM の副問い合わせと WITH の名前の列（`(SELECT uid FROM orders) o` の `o.uid`）は、中の SELECT で同じ名前の項目をたどり、元のテーブルの列（`orders.uid`）として数える。`SUM(x) AS s` のような計算した値の項目は列に数えない。中の SELECT が `SELECT *` なら中のテーブルの列とし、中にテーブルを 2 つ以上書いたときは「?.列」になる
 - 副問い合わせの中の列は副問い合わせの中の句と、副問い合わせを書いた外側の句の両方に数える。`WHERE id IN (SELECT user_id FROM orders)` の `orders.user_id` は SELECT と WHERE になる
-- application.yml、Kotlin のソース、jar の中の mapper は読まない
-- `target`、`build`、`bin`、`out` と、`.git` などのフォルダは読まない（ビルドの出力にある mapper のコピーを、二重に読まないため）
+- Kotlin のソースと、jar の中の mapper は読まない。MyBatis-Plus の `BaseMapper` の `selectById` のように、ライブラリが起動時に作る文も、ソースに SQL が無いので一覧に出ない
+- MyBatis Dynamic SQL の `SqlProviderAdapter` を使う文（MyBatis Generator の MyBatis3DynamicSql で作る `selectMany` など）は、呼び出し元が Java で組み立てた SQL を実行するので、SQL とテーブルを表示しない。「注意」にその旨を表示する
+- 継承元のインターフェースに書いたアノテーションの文は、MyBatis では継承した mapper ごとに `UserMapper.selectAll` のような id で登録されるが、ここでは継承元の namespace の文として 1 つだけ表示する。継承した mapper の型や文字列の id からの呼び出しは、この文の呼び出し元にまとめる
+- iBATIS 2 の SQL マップ（`<sqlMap>` の XML）は読まない。見つけたときは警告に出す
+- mapper XML は XML の宣言の `encoding` の文字コードで読む。`Shift_JIS` と宣言したファイルは、Windows で書いた機種依存文字（`①`、`㈱` など）も読めるように Windows-31J として読む。Java のソースは UTF-8 として読み、読めなければ Windows-31J として読む
+- Java のソースは、Java 21 までの書き方（パターンの switch、レコードのパターンなど）と、Java 22 の名前の無い変数（`catch (Exception _)`）を読む。解析できないファイルは警告に出し、そのファイルの中の呼び出しは数えない
+- `target`、`build`、`bin`、`out` のフォルダは読まない（ビルドの出力にある mapper のコピーを、二重に読まないため）。ただし、`src` の下にあるもの（`src/main/java/com/example/batch/out` のようなパッケージのフォルダ）は読む。`.git` などのフォルダは読まない。権限が無いなどで開けないフォルダがあれば、警告する
 - 一覧に表示するのは並べ替えた順で先頭の 1,000 件まで。それより多いときは、検索語を足して絞り込むか、CSV に出力する
 
 ## 安全のための作り
@@ -368,7 +467,7 @@ Maven と JDK 17 以降が必要です。`build.bat` は `start.bat` と同じ�
 |---|---|
 | `mybatissqlsearch.xml` | XML を行番号付きで読む |
 | `mybatissqlsearch.core` | ファイルを探し、mapper XML の文を SQL に展開する |
-| `mybatissqlsearch.javasrc` | Java のソースから、アノテーションと Provider の文を読む。文の呼び出し元を探す |
+| `mybatissqlsearch.javasrc` | Java のソースから、アノテーションと Provider の文を読む。文の呼び出し元を探し、`${...}` に入る値を呼び出し元から読む |
 | `mybatissqlsearch.sql` | 展開した SQL を構文解析して、テーブルと列、列を書いた句を取り出す |
 | `mybatissqlsearch.search` | 検索と絞り込みの条件、一致した範囲の計算 |
 | `mybatissqlsearch.web` | HTTP サーバー、起動と終了、タスクトレイ |

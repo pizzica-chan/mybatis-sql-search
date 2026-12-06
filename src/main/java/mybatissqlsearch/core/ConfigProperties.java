@@ -2,14 +2,19 @@ package mybatissqlsearch.core;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import mybatissqlsearch.xml.XNode;
 
 /**
@@ -17,13 +22,24 @@ import mybatissqlsearch.xml.XNode;
  *
  * <p>MyBatis は mybatis-config.xml の properties 要素の値で、mapper の ${...} を置き換える。
  * properties 要素は、子の property 要素を読んだあとに、resource か url で指定したファイルを読む（同じ名前ならファイルの値が勝つ）。
- * Spring Boot の application.properties の mybatis.configuration-properties.* も、同じ値として読む。
+ * Spring で渡した値（Spring Boot の application.properties と application.yml の mybatis.configuration-properties.*、
+ * Spring の XML の設定ファイルの SqlSessionFactoryBean の configurationProperties）も読み、mybatis-config.xml の値より優先する。
  */
 final class ConfigProperties {
 
-    private static final String SPRING_PREFIX = "mybatis.configuration-properties.";
+    /**
+     * mybatis.configuration-properties.名前。Spring はキーの書き方の違い（configurationProperties、
+     * configuration_properties、[名前] の括弧）を同じキーとして扱う
+     */
+    private static final Pattern SPRING_KEY = Pattern.compile(
+            "(?i)mybatis\\.configuration[-_]?properties(?:\\.\\[(.+)\\]|\\.(.+)|\\[(.+)\\])");
+    /** YAML の「キー: 値」。キーは引用符で囲んでもよい */
+    private static final Pattern YAML_ENTRY = Pattern.compile(
+            "(\"[^\"]*\"|'[^']*'|[^:\\s][^:]*?)\\s*:(?:\\s+(.*))?");
 
     private final Map<String, String> values = new LinkedHashMap<>();
+    /** Spring で渡した値。mybatis-config.xml の値より優先する */
+    private final Map<String, String> spring = new LinkedHashMap<>();
     private final List<Path> propertyFiles;
     private final Path root;
     private final Consumer<String> warn;
@@ -66,23 +82,132 @@ final class ConfigProperties {
         }
     }
 
-    /** Spring Boot の application*.properties から mybatis.configuration-properties.* を読む。 */
+    /** Spring の XML の設定ファイルで、SqlSessionFactoryBean の configurationProperties に書いた値を読む。 */
+    void readSpringXml(byte[] bytes) {
+        SpringXmlBeans.sessionFactoryProperties(bytes).forEach(spring::putIfAbsent);
+    }
+
+    /**
+     * Spring Boot の application*.properties と application*.yml から mybatis.configuration-properties.* を読み、
+     * Spring で渡した値を mybatis-config.xml の値に重ねる。MyBatis は Spring から渡した値を、mybatis-config.xml の
+     * properties 要素の値より優先する。最後に 1 回だけ呼ぶ
+     */
     void readSpringBoot() {
         for (Path file : propertyFiles) {
             String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
             if (!name.startsWith("application")) {
                 continue;
             }
-            Properties loaded = load(file);
-            if (loaded == null) {
-                continue;
-            }
-            for (String key : loaded.stringPropertyNames()) {
-                if (key.startsWith(SPRING_PREFIX)) {
-                    values.putIfAbsent(key.substring(SPRING_PREFIX.length()), loaded.getProperty(key));
+            Map<String, String> loaded;
+            if (name.endsWith(".yml") || name.endsWith(".yaml")) {
+                loaded = loadYaml(file);
+            } else {
+                Properties p = load(file);
+                loaded = new LinkedHashMap<>();
+                if (p != null) {
+                    p.stringPropertyNames().forEach(k -> loaded.put(k, p.getProperty(k)));
                 }
             }
+            loaded.forEach((key, value) -> {
+                Matcher m = SPRING_KEY.matcher(key);
+                if (m.matches()) {
+                    String name2 = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
+                    spring.putIfAbsent(name2, value);
+                }
+            });
         }
+        values.putAll(spring);
+    }
+
+    /**
+     * YAML のファイルを、Spring と同じ「a.b.c」の形のキーにして読む。入れ子のマップと、1 行に書いた値だけを読む。
+     * リストの項目、複数行の値（| や &gt;）、{ } や [ ] で書いた値は読まない
+     */
+    private Map<String, String> loadYaml(Path file) {
+        Map<String, String> out = new LinkedHashMap<>();
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+        } catch (IOException | java.io.UncheckedIOException e) {
+            warn.accept(root.relativize(file) + ": YAML のファイルを読めません: " + e.getMessage());
+            return out;
+        }
+        Deque<int[]> indents = new ArrayDeque<>();
+        Deque<String> keys = new ArrayDeque<>();
+        int skipDeeperThan = -1;
+        for (String raw : lines) {
+            String line = stripYamlComment(raw);
+            if (line.isBlank()) {
+                continue;
+            }
+            int indent = line.length() - line.stripLeading().length();
+            String body = line.strip();
+            if (indent == 0 && (body.equals("---") || body.equals("..."))) {
+                indents.clear();
+                keys.clear();
+                skipDeeperThan = -1;
+                continue;
+            }
+            if (skipDeeperThan >= 0) {
+                if (indent > skipDeeperThan) {
+                    continue;
+                }
+                skipDeeperThan = -1;
+            }
+            while (!indents.isEmpty() && indents.peek()[0] >= indent) {
+                indents.pop();
+                keys.pop();
+            }
+            if (body.startsWith("- ") || body.equals("-")) {
+                skipDeeperThan = indent;
+                continue;
+            }
+            Matcher m = YAML_ENTRY.matcher(body);
+            if (!m.matches()) {
+                continue;
+            }
+            String key = unquote(m.group(1).strip());
+            String value = m.group(2) == null ? "" : m.group(2).strip();
+            String full = keys.isEmpty() ? key : keys.peek() + "." + key;
+            if (value.isEmpty()) {
+                indents.push(new int[] {indent});
+                keys.push(full);
+            } else if (value.startsWith("|") || value.startsWith(">")) {
+                skipDeeperThan = indent;
+            } else if (!value.startsWith("{") && !value.startsWith("[") && !value.startsWith("&")
+                    && !value.startsWith("*")) {
+                out.putIfAbsent(full, unquote(value));
+            }
+        }
+        return out;
+    }
+
+    /** 行の # から後ろ（コメント）を除く。引用符の中の # は残す */
+    private static String stripYamlComment(String line) {
+        char quote = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == '#' && (i == 0 || Character.isWhitespace(line.charAt(i - 1)))) {
+                return line.substring(0, i);
+            }
+        }
+        return line;
+    }
+
+    private static String unquote(String s) {
+        if (s.length() >= 2 && s.charAt(0) == '\'' && s.charAt(s.length() - 1) == '\'') {
+            return s.substring(1, s.length() - 1).replace("''", "'");
+        }
+        if (s.length() >= 2 && s.charAt(0) == '"' && s.charAt(s.length() - 1) == '"') {
+            return s.substring(1, s.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+        return s;
     }
 
     /**

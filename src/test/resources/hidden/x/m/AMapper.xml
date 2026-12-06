@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="x.m.AMapper">
+<select id="s1">SELECT 1 FROM a1</select>
+<select id="s2">SELECT 1 FROM a2</select>
+<select id="s3">SELECT 1 FROM a3</select>
+<select id="s4">SELECT 1 FROM a4</select>
+<select id="s5">SELECT 1 FROM a5</select>
+<select id="s6">SELECT 1 FROM a6</select>
+<select id="s7">SELECT 1 FROM a7</select>
+<select id="s8">SELECT 1 FROM a8</select>
+</mapper>

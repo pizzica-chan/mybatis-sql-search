@@ -37,13 +37,15 @@ final class NestedSelects {
     private record MapInfo(List<Link> selects, List<String> refs) {
     }
 
-    private static final Pattern RESULT_MAP_ANNOTATION = Pattern.compile("@ResultMap\\s*\\(([^)]*)\\)");
+    /** アノテーションは、import せずに完全な名前（@org.apache.ibatis.annotations.ResultMap）でも書ける */
+    private static final String PKG = "(?:org\\.apache\\.ibatis\\.annotations\\.)?";
+    private static final Pattern RESULT_MAP_ANNOTATION = Pattern.compile("@" + PKG + "ResultMap\\s*\\(([^)]*)\\)");
     private static final Pattern ONE_MANY_SELECT = Pattern.compile(
-            "@(?:One|Many|Arg)\\s*\\([^)]*?select\\s*=\\s*\"([^\"]+)\"");
+            "@" + PKG + "(?:One|Many|Arg)\\s*\\([^)]*?select\\s*=\\s*\"([^\"]+)\"");
     private static final Pattern ONE_MANY_RESULT_MAP = Pattern.compile(
-            "@(?:One|Many|Arg)\\s*\\([^)]*?resultMap\\s*=\\s*\"([^\"]+)\"");
+            "@" + PKG + "(?:One|Many|Arg)\\s*\\([^)]*?resultMap\\s*=\\s*\"([^\"]+)\"");
     /** @Results(id = "...") で名前を付けた resultMap。ほかのメソッドの @ResultMap からも使える。id は value のあとにも書ける */
-    private static final Pattern RESULTS = Pattern.compile("@Results\\s*\\(");
+    private static final Pattern RESULTS = Pattern.compile("@" + PKG + "Results\\s*\\(");
     private static final Pattern RESULTS_ID = Pattern.compile("(?<![\\w.])id\\s*=\\s*\"([^\"]+)\"");
     private static final Pattern STRING = Pattern.compile("\"([^\"]+)\"");
     /** resultMap の中で select や resultMap を書ける要素 */
@@ -190,7 +192,7 @@ final class NestedSelects {
                 runners.computeIfAbsent(to, k -> new ArrayList<>()).add(from);
                 for (Caller c : callers.getOrDefault(from, List.of())) {
                     if (where.add(c.relativePath() + ":" + c.line())) {
-                        added.add(new Caller(c.file(), c.relativePath(), c.line(), c.method(), c.code(), from));
+                        added.add(new Caller(c.file(), c.relativePath(), c.line(), c.method(), c.code(), from, c.note()));
                     }
                 }
                 for (Link l : runBy.getOrDefault(from, List.of())) {

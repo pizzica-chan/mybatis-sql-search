@@ -86,7 +86,12 @@ class ImpactTest {
     @Test
     void reportsMethodsWithoutCallersAndStatementsWithoutCallers() {
         List<String> routes = routes(analyze("findOrders"));
-        assertEquals(List.of("NO_CALLER: ItemService.first", "NO_CALLER: OrphanService.orphan"), routes);
+        assertEquals(List.of("NO_CALLER: ItemService.first", "NO_CALLER: OrphanService.orphan",
+                "NO_CALLER: OrphanService.unused"), routes);
+        // private のメソッドかどうかで、使われていない可能性の高さを見分ける
+        assertTrue(method("OrphanService.unused").privateMethod());
+        assertTrue(!method("OrphanService.orphan").privateMethod());
+        assertTrue(method("UserServiceImpl.update").privateMethod());
 
         Impact.Result none = analyze("deleteAll");
         assertTrue(none.routes().isEmpty());
@@ -212,7 +217,7 @@ class ImpactTest {
 
     @Test
     void nestedSelectsRunWithTheStatementsThatUseTheResultMap() {
-        // 親クラスのメソッドが返す mapper からの呼び出し（RoleApi）は、呼び出しの木だけが見つける。それも経路にする
+        // 親クラスのメソッドが返す mapper からの呼び出し（RoleApi）も経路にする
         assertEquals(List.of("GET /api/users/{id}/roles: RoleApi.roles"), routes(analyze("findUserWithRoles")).stream()
                 .filter(x -> x.contains("RoleApi")).toList());
         Impact.Result r = analyze("findRoles");
@@ -222,8 +227,14 @@ class ImpactTest {
             assertEquals("com.example.app.mapper.UserMapper.findUserWithRoles", route.via());
         }
         SqlStatement roles = result.statements().get(idx("findRoles"));
-        assertEquals(List.of("RoleController.roles:com.example.app.mapper.UserMapper.findUserWithRoles"),
+        assertEquals(List.of("RoleApi.roles:com.example.app.mapper.UserMapper.findUserWithRoles",
+                "RoleController.roles:com.example.app.mapper.UserMapper.findUserWithRoles"),
                 roles.callers().stream().map(c -> c.method() + ":" + c.via()).toList());
+        // 呼び出しの流れのタブも同じ場所から始める
+        List<String> starts = Impact.starts(graph, roles).stream()
+                .map(st -> graph.method(st.method()).displayName() + ":" + st.file().getFileName() + ":" + st.via()).toList();
+        assertEquals(List.of("RoleApi.roles:RoleApi.java:com.example.app.mapper.UserMapper.findUserWithRoles",
+                "RoleController.roles:RoleController.java:com.example.app.mapper.UserMapper.findUserWithRoles"), starts);
     }
 
     @Test

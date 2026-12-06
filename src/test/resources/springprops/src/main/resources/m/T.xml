@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="w.T">
+  <select id="s" resultType="map">
+    SELECT * FROM ${t} JOIN ${keep} USING (id) JOIN ${a.b} USING (id) JOIN ${x} USING (id) JOIN ${v} USING (id) JOIN ${late} USING (id) JOIN ${p.q} USING (id) JOIN ${camel} USING (id) WHERE c = '${q}'
+  </select>
+</mapper>

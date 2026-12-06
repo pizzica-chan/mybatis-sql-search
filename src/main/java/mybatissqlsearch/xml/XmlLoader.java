@@ -25,6 +25,17 @@ public final class XmlLoader {
     }
 
     public static XNode parse(byte[] content, String systemId) throws IOException, SAXException {
+        return parse(new InputSource(new ByteArrayInputStream(content)), systemId);
+    }
+
+    /**
+     * 文字列にした XML を解析する。XML の宣言の encoding は使わない（宣言と違う文字コードで読んだ文字列を渡せる）
+     */
+    public static XNode parseText(String text, String systemId) throws IOException, SAXException {
+        return parse(new InputSource(new StringReader(text)), systemId);
+    }
+
+    private static XNode parse(InputSource source, String systemId) throws IOException, SAXException {
         SAXParserFactory factory = SAXParserFactory.newInstance();
         factory.setNamespaceAware(false);
         factory.setValidating(false);
@@ -47,7 +58,6 @@ public final class XmlLoader {
         } catch (SAXException ignored) {
             // CDATA の区切りが分からなくても読み込みは続ける
         }
-        InputSource source = new InputSource(new ByteArrayInputStream(content));
         source.setSystemId(systemId);
         reader.parse(source);
         return handler.root;

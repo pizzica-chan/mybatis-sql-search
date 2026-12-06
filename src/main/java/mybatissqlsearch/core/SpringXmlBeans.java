@@ -1,10 +1,13 @@
 package mybatissqlsearch.core;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -28,20 +31,8 @@ final class SpringXmlBeans {
 
     /** bean 要素を読む。XML として読めなければ空 */
     static List<XmlBean> read(byte[] bytes) {
-        Document doc;
-        try {
-            DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
-            f.setNamespaceAware(false);
-            f.setValidating(false);
-            f.setExpandEntityReferences(false);
-            f.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-            f.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
-            f.setFeature("http://xml.org/sax/features/external-general-entities", false);
-            f.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-            DocumentBuilder b = f.newDocumentBuilder();
-            b.setErrorHandler(null);
-            doc = b.parse(new InputSource(new ByteArrayInputStream(bytes)));
-        } catch (Exception e) {
+        Document doc = parse(bytes);
+        if (doc == null) {
             return List.of();
         }
         List<XmlBean> out = new ArrayList<>();
@@ -59,6 +50,83 @@ final class SpringXmlBeans {
             out.add(new XmlBean(beanName(e, className), className.replace('$', '.'), propertyRefs(e)));
         }
         return out;
+    }
+
+    /**
+     * SqlSessionFactoryBean の configurationProperties に書いた値。MyBatis は mapper の ${...} をこの値で置き換える。
+     * props 要素、map 要素、properties の形式で書いた value 要素を読む。ほかの Bean を ref で指したものは読まない
+     */
+    static Map<String, String> sessionFactoryProperties(byte[] bytes) {
+        Document doc = parse(bytes);
+        Map<String, String> out = new LinkedHashMap<>();
+        if (doc == null) {
+            return out;
+        }
+        NodeList all = doc.getElementsByTagName("*");
+        for (int i = 0; i < all.getLength(); i++) {
+            Element bean = (Element) all.item(i);
+            if (!isTag(bean, "bean") || !bean.getAttribute("class").strip().endsWith("SqlSessionFactoryBean")) {
+                continue;
+            }
+            for (Element p : children(bean, "property")) {
+                if (!p.getAttribute("name").strip().equals("configurationProperties")) {
+                    continue;
+                }
+                for (Element props : children(p, "props")) {
+                    for (Element prop : children(props, "prop")) {
+                        out.putIfAbsent(prop.getAttribute("key").strip(), prop.getTextContent().strip());
+                    }
+                }
+                for (Element map : children(p, "map")) {
+                    for (Element entry : children(map, "entry")) {
+                        String value = entry.hasAttribute("value") ? entry.getAttribute("value")
+                                : children(entry, "value").stream().map(Node::getTextContent).findFirst().orElse(null);
+                        if (value != null) {
+                            out.putIfAbsent(entry.getAttribute("key").strip(), value.strip());
+                        }
+                    }
+                }
+                for (Element value : children(p, "value")) {
+                    Properties loaded = new Properties();
+                    try {
+                        loaded.load(new StringReader(value.getTextContent()));
+                    } catch (IOException | IllegalArgumentException e) {
+                        continue;
+                    }
+                    loaded.stringPropertyNames().forEach(k -> out.putIfAbsent(k, loaded.getProperty(k)));
+                }
+            }
+        }
+        out.remove("");
+        return out;
+    }
+
+    private static List<Element> children(Element parent, String name) {
+        List<Element> out = new ArrayList<>();
+        for (Node c = parent.getFirstChild(); c != null; c = c.getNextSibling()) {
+            if (c instanceof Element e && isTag(e, name)) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    private static Document parse(byte[] bytes) {
+        try {
+            DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
+            f.setNamespaceAware(false);
+            f.setValidating(false);
+            f.setExpandEntityReferences(false);
+            f.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            f.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            f.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            f.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            DocumentBuilder b = f.newDocumentBuilder();
+            b.setErrorHandler(null);
+            return b.parse(new InputSource(new ByteArrayInputStream(bytes)));
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static boolean isTag(Node n, String name) {

@@ -167,3 +167,171 @@
   - CRUD 表と列の使われ方の表で、1 文字の見出しが数の札の右肩に乗り、ずれて見えた（利用者の指摘）。見出しと札を列の中央にそろえた
   - 表の行にマウスを乗せたときの色の指定が CSS に二重にあった
   - README のファイルの一覧の Enter の説明が、SQL の無いファイル（「ソース」のタブに表示する）と合っていなかった。「検索の書き方」の画面の「画面の案内を表示する」の説明文を、読点の続かない文に直した
+
+## 2026-12-06 前回のレビューで対象外にした所のセルフレビュー
+
+- 観点: 技術的な正しさ、日本語の表記、横展開
+- 範囲: 前回（同じ日の 1 回目）に対象外にした stop.bat と `Launcher.stop`、`build.bat` のアプリの終了、ソースのタブ（`app.js` の表示・語の選び方・定義の候補、`WebServer` の `/api/source` と `/api/definition`、`CallGraph.definitionsOf`）、列の検索の `SELECT *`（`SearchQuery` の列の比べ方と色付け）と、コミット b3cc719 の差分。ソースのタブは開発用に起動したアプリで確かめた。`ColumnUsages` と `SqlAnalyzer` の副問い合わせをたどる処理は、テストを読むだけにした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 3 件。3 件を直した（この記録と同じコミット）
+  - 「ソース」のタブで、語の右の空いた所を押しても、その語を押したことになった（ブラウザが行の中で最も近い文字の位置を返すため）。押した位置が語の上にあるときだけ語とするようにした。右クリックのメニューも同じ
+  - ファイルの一覧で、SQL の無いファイルをキーボードで開くと、フォーカスが「ソース」のタブに移り、一覧を続けてたどれなかった
+  - `/api/source` のパスの説明とファイルの一覧を取る関数の説明が、ファイルの一覧にすべてのファイルを出す変更の前のままだった
+
+## 2026-12-06 検索と呼び出し元の漏れと誤りのレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: SQL の検索（`SearchQuery`）、呼び出し元の検索（`CallerFinder`、`Declarations`）、呼び出しの木（`CallGraph`）、`${...}` の値（`VariableTracer`）、README の該当する節と `local-samples` の説明。書き方ごとに見つけるべき呼び出しと見つけてはいけない呼び出しを並べた試験用のソース（`src/test/resources/callers`、`graphpatterns`）と、Entity や Map を渡す会員のサンプル（`local-samples/src/main/java/sample/member`）を作り、開発用に起動したアプリでも確かめた。影響範囲の経路の組み立て（`Impact`）、SQL の解析（`SqlAnalyzer`、`ColumnUsages`）、Provider の SQL の組み立ては、既存のテストを読むだけにした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 19 件。19 件を直した（この記録と同じコミット）。`SearchQuery` には指摘なし
+  - 呼び出し元の検索が見つけなかった書き方（8 件）: mapper の default メソッドから同じ mapper の文を呼ぶ、ほかのクラスのフィールド・getter・レコードの成分・static のメソッドが返す mapper、`List.get(0)` や `Optional.orElseThrow()` で取り出した mapper、関数型の変数に入れるラムダと `X.class` と一緒に渡すラムダの引数、MyBatis-Plus の `ServiceImpl<UserMapper, User>` の `baseMapper`、内側のクラスから外側のクラスの親クラスのフィールド、定数・ローカル変数・条件演算子で組み立てた文の id、namespace を省いた文の id
+  - 呼び出しの木が経路をつながなかった書き方（4 件）: レコードの成分と static の定数、ほかのオブジェクトの getter とフィールド、入れ物から取り出した要素、親クラスの型引数で決まる型変数のフィールド
+  - `${...}` の値（5 件）: Map や Entity に入れた値を読んでいなかった。初期値の無いフィールドを、コンストラクターで値を入れていても空の文字列としていた。ループの中で mapper を呼んだあとに入れた値（次の回に届く）を候補にしていなかった。getter や setter が値を変えるときも、入れた値をそのまま使っていた。`${address.city}` の説明が「2 段より深い値」となっていて、値と合わなかった
+  - 説明（2 件）: README に「id を組み立てて渡す呼び出しは見つけられない」とあり、定数で組み立てた id を見つけるようになったあとの動作と合わなかった。`local-samples/README.md` の文の数と、`CustomerMapper.updateGrade` を入口まで届かない例としていた説明が古かった
+
+## 2026-12-06 検索と呼び出し元の漏れと誤りのレビュー（2 回目）
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 読み込むフォルダの選び方（`MapperScanner` のフォルダのたどり方）、`<selectKey>` の SQL（`SqlResolver`、`JavaMapperReader`）、文の操作の判定（`SqlAnalyzer` の INSERT と MERGE）、呼び出し元の検索の継承・型変数・共通の DAO（`CallerFinder`）、呼び出しの木のメソッドの外のコードと型変数（`CallGraph`）、README と条件を組み立てるダイアログの該当する説明。試験用のソース（`src/test/resources/generics`、`hidden`、`wrappers`、`typevars`）を作り、呼び出し元の検索で見つけた呼び出しがすべて呼び出しの木のメソッドに結び付くかを、試験用のソースのすべてで確かめた。Provider の SQL の組み立て、`ColumnUsages` の列の判定、画面の動作は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 10 件。10 件を直した（この記録と同じコミット）
+  - ビルドの出力と同じ名前のフォルダ（`target`、`build`、`bin`、`out`）を、`src` の下のパッケージのフォルダ（`com/example/batch/out`）でも読んでいなかった
+  - 開けないフォルダを、警告せずに読み飛ばしていた
+  - `<selectKey>` と `@SelectKey` の SQL を検索の対象にせず、そのテーブルと列を文のテーブルと列に含めていなかった
+  - `ON DUPLICATE KEY UPDATE` と `ON CONFLICT ... DO UPDATE` を書いた INSERT を、更新する文に数えていなかった。MERGE を、WHEN に書いた操作によらず作る文と更新する文に数え、`DELETE WHERE` や `WHEN MATCHED THEN DELETE` の削除を数えていなかった
+  - 呼び出し元の検索が mapper XML の無い継承元のインターフェース（`BaseMapper<T>`）の型の変数と default メソッド、型変数で宣言した mapper の変数（`M extends BaseMapper<T>`）からの呼び出しを見つけていなかった
+  - 呼び出し元の検索が引数の文字列をそのまま文の id として SqlSession に渡す共通の DAO のメソッドを通した呼び出しを見つけていなかった
+  - 呼び出し元の検索が id の前に namespace を付けて SqlSession に渡す共通の DAO（`session.selectList(namespace + "." + id, p)`）を通した呼び出しを見つけていなかった。namespace が決まらない呼び出しは、同じ id の文をすべて「namespace 不明」の印を付けた呼び出し元にした（漏れを防ぐため、誤りを含みうる候補として出す）
+  - 呼び出しの木が、フィールドの初期値、初期化ブロック、レコードのコンパクトコンストラクター、enum の定数ごとに書いたメソッドの中の呼び出しを持っていなかった。そのため、呼び出し元の検索が見つけた呼び出しが、影響範囲の経路から抜けていた
+  - 呼び出しの木が型変数で宣言した変数からの呼び出しを、型変数を宣言した親クラス自身のメソッドの中（`BaseCtl<S>` の `service.run()`）と、メソッドの型変数（`<T extends Svc>`）でたどっていなかった
+  - README に、フィールドの初期値と型変数のフィールドからの呼び出しを「たどらない」と書いてあり、MERGE の数え方の説明も古かった。条件を組み立てるダイアログの操作のツールチップも同じだった
+
+## 2026-12-06 検索と呼び出し元の漏れと誤りのレビュー（3 回目）
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: アノテーションの読み込み（`JavaMapperReader`）、resultMap のネストした select（`NestedSelects`）、クラスの中に書いたインターフェースを呼ぶコードの検索（`CallerFinder`、`CallGraph`）、`${...}` で受け取るテーブルの検索と CRUD 表（`SearchQuery`、`WebServer`）、コマンドラインの読み込み（`Cli`）、mapper XML の書き方の違い（BOM、DTD の無いもの、単一引用符、Shift_JIS、`.XML`、実体参照）、README の該当する説明。書き方ごとに試験用のソースを作って確かめた。Provider の SQL の組み立て、`ColumnUsages` の列の判定、画面の動作は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 4 件。4 件を直した（この記録と同じコミット）。mapper XML の書き方の違いには指摘なし
+  - クラスの中に書いた mapper インターフェース（namespace は `Outer$InnerMapper`）を呼ぶコードを、呼び出し元の検索と呼び出しの木が見つけていなかった
+  - `FROM ${table}` の文が、呼び出し元が渡す値（`"sales"`）のテーブルの検索（`table:sales`、`select:sales`）と CRUD 表に出なかった。コマンドラインは `${...}` の値を読んでいなかった
+  - import せずに完全な名前（`@org.apache.ibatis.annotations.Select`）で書いたアノテーションの文を読んでいなかった
+  - 同じく完全な名前で書いた `@ResultMap`、`@Results`、`@One`、`@Many`、`@Arg` を読まず、ネストした select の呼び出し元を足していなかった
+
+## 2026-12-06 Provider の SQL と列の判定のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: Provider の SQL の組み立て（`ExprEvaluator`、`SqlBuilderRenderer`）、構文解析のエラー（`SqlAnalyzer`）、SQL の全体を `${...}` で受け取る文（`MapperScanner`）、列の判定（`ColumnUsages`、`SqlAnalyzer` の列の集め方）、README の該当する説明。Provider の書き方 18 通りと、列の判定を調べる SQL 27 通りを作って確かめた。呼び出し元の検索、影響範囲、画面の動作は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 6 件。6 件を直した（この記録と同じコミット）。SQL ビルダーの句の並び（JOIN の種類の順、OR と AND、LIMIT と OFFSET、複数行の INSERT）、テキストブロック、`ProviderMethodResolver`、`ProviderContext` を受け取るメソッドには指摘なし
+  - Provider がほかのクラスの static メソッド（`SqlHelper.selectAll("t")`）、親クラスのメソッド、static import したメソッドで組み立てる SQL を、`${...}` のまま残していた。テーブルも取り出せなかった
+  - SQL ビルダーを、ほかのクラスや親クラスのメソッドに渡して足した WHERE を、知らせずに SQL から落としていた。SQL ビルダーを返すメソッド（`Conditions.base("t").WHERE(...)`）の SQL も組み立てていなかった
+  - SQL の全体が `${...}` の文で、構文解析できない理由に Java の内部のエラー文（`Cannot invoke ... because ... is null`）を表示していた
+  - `<select>${sql}</select>` のように SQL の全体を受け取る文は、呼び出し元が SQL の文字列を渡していても、テーブルと列が空で、テーブルの検索と CRUD 表に出なかった
+  - ウィンドウ関数の `PARTITION BY` と `ORDER BY`、`WINDOW` 句、集計関数の中の ORDER BY（`STRING_AGG`、`WITHIN GROUP`、`KEEP`、`GROUP_CONCAT`）、`FILTER (WHERE ...)` に書いた列を、どの句の列にも数えていなかった。`GROUP_CONCAT` の中の列はまったく数えていなかった
+  - `JOIN ... USING (user_id)` の列を「?.user_id」にして、`join:orders.user_id` の条件で見つけられなかった
+
+## 2026-12-06 動的 SQL の展開と検索のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: mapper XML の動的 SQL の展開（`SqlResolver`）、検索語と絞り込みの条件の一致（`SearchQuery`、`app.js` の検索語の区切り方）、DB ごとの書き方の構文解析（`SqlAnalyzer`、`TableExtractor`）、README の該当する説明。動的 SQL 15 通り、検索の条件 44 通り、DB ごとの書き方 45 通り（Oracle、MySQL、PostgreSQL、SQL Server、DB2）を作って確かめた。呼び出し元の検索、影響範囲、Provider、画面の表示は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 4 件。4 件を直した（この記録と同じコミット）。動的 SQL の展開（`<where>` の小文字の `and` と改行の前の `AND`、`<trim>` の `|` で区切った prefixOverrides、`<set>`、入れ子の `<foreach>`、include の `<property>`、CDATA）と、全角の空白で区切った検索語、Windows の区切り文字（`\`）で書いたファイルのパスには指摘なし
+  - SQL Server の角かっこの名前（`[dbo].[Users]`）を書いた SQL を構文解析できず、列を 1 つも取り出していなかった。`col:` や `where:` の検索と列の使われ方の表に出なかった
+  - SQL Server の `OUTPUT inserted.id` と MySQL の `LOCK IN SHARE MODE` を書いた SQL を構文解析できず、列を取り出していなかった
+  - 構文解析できない Oracle の `INSERT ALL INTO a ... INTO b ...` で、2 つ目からの書き込み先を「読む」テーブルにしていた
+  - 閉じていない `"` を含む検索語（入力の途中の `"order`）で、`"` も探す文字に含めて、1 件も一致しなかった
+
+## 2026-12-06 Provider、列の判定、検索を直した変更のセルフレビュー
+
+- 観点: 技術的な正しさ、横展開、日本語の表記
+- 範囲: この日の 3 回のデバッグ（「検索と呼び出し元の漏れと誤りのレビュー（3 回目）」「Provider の SQL と列の判定のレビュー」「動的 SQL の展開と検索のレビュー」）で変えたコード（`NestedSelects`、`ExprEvaluator`、`SqlBuilderRenderer`、`JavaMapperReader`、`MapperScanner`、`SqlAnalyzer`、`ColumnUsages`、`TableExtractor`、`SearchQuery`、`app.js` の検索語の区切り方）とテスト、README と REVIEWS.md の該当する説明。式の評価を変えたことが呼び出し元の検索（文の id の評価）と `${...}` の値に及ぼす影響も確かめた。それより前の変更と画面の動作は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 4 件。4 件を直した（この記録と同じコミット）
+  - Provider の親クラスのメソッドから呼ぶメソッド（`table()`）を親クラスのものとして読み、Provider に指定したクラスで上書きしたメソッドを使っていなかった。Provider のメソッドそのものが親クラスにあるときは以前からこうなっていた。この日の変更で、Provider のクラスから親クラスの補助のメソッドを呼ぶ場合にも同じ誤りが出るようになっていた
+  - `super.table()` を、子クラスで上書きしたメソッドとして読んでいた
+  - `UPDATE t SET ... FROM a JOIN b USING (k)` の `k` を、FROM のテーブル `a` ではなく、更新するテーブル `t` の列にしていた
+  - `${sql}` の文で、呼び出し元が渡す SQL からテーブルを取り出せなかったときも、詳細の「注意」に「テーブルと列を取り出した」と書いていた
+
+## 2026-12-06 影響範囲の入口と `${...}` の値のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 影響範囲の呼び出しのたどり方と入口の見分け方（`CallGraph`、`app.js` の入口の種類）、`${...}` を置き換える値の読み込み（`ConfigProperties`、`SpringXmlBeans`、`MapperScanner` のファイルの集め方）、README の該当する説明。呼び出しと入口の書き方 16 通り、`${...}` の値の書き方 10 通りを作って確かめた。Spring で渡した値と mybatis-config.xml の値のどちらを優先するかは、MyBatis 3.5.14 と mybatis-spring 2.1.2 の jar を逆アセンブルして確かめた。検索、呼び出し元の検索、Provider、列の判定、画面の表示は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 8 件。8 件を直した（この記録と同じコミット）。メソッド参照（`this::one`、`core::touch`、`Optional` の `ifPresent`、コンストラクター参照のあと）、`Outer.this`、可変長引数、`getBean`、テンプレートメソッドには指摘なし
+  - static import したメソッドの呼び出し（`util(core)`）をたどらず、経路がそこで切れていた
+  - JAX-RS の `@GET` や `@POST` を付けたメソッドを入口にせず、「呼び出し元が見つからないメソッド」に出していた
+  - `CommandLineRunner` と `ApplicationRunner` の `run`、`@PostConstruct`、`InitializingBean` の `afterPropertiesSet` を入口にしていなかった
+  - Quartz のジョブの `execute` と、Spring Batch の `Tasklet`、`ItemReader`、`ItemProcessor`、`ItemWriter` のメソッドを入口にしていなかった
+  - application.yml の `mybatis.configuration-properties` を読まず、`${...}` をそのまま残していた
+  - Spring の XML の設定ファイルで `SqlSessionFactoryBean` の `configurationProperties` に書いた値を読んでいなかった
+  - `mybatis.configurationProperties.x` や `mybatis.configuration_properties[a.b]` のように書いたキーを読んでいなかった。Spring はこれらを `mybatis.configuration-properties` と同じキーとして扱う
+  - mybatis-config.xml と application.properties に同じ名前の値があるとき、mybatis-config.xml の値を使っていた。MyBatis は Spring から渡した値を優先する
+
+## 2026-12-06 CRUD の判定と新しい Java の書き方のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 文の操作とテーブルの判定（`SqlAnalyzer`、`TableExtractor` の推定）、Java のソースの読み込み（`JavaSources`）、変数の型の決め方（`Declarations`）、SqlSession に渡す文の id の評価（`CallerFinder`、`ExprEvaluator`）、README の該当する説明。操作の判定を調べる SQL 33 通りと、Java の書き方 13 通り、文の id の組み立て方 12 通りを作って確かめた。列の判定、Provider、画面の表示は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 9 件。9 件を直した（この記録と同じコミット）。upsert（`ON CONFLICT DO UPDATE`、`ON DUPLICATE KEY UPDATE`）、MERGE、`DELETE ... USING`、複数の文をつないだ SQL、`LATERAL`、`UNNEST`、`VALUES` の表、パターンの switch、レコードのパターン、`yield`、テキストブロック、`CompletableFuture` に渡すラムダ、mapper の default メソッドには指摘なし
+  - `SELECT ... INTO new_t FROM t` で作るテーブルを、テーブルの一覧と CRUD 表に出していなかった
+  - `CREATE TABLE t2 AS SELECT ...` で作るテーブルを「読む」にしていた。`DROP TABLE` のテーブルも「読む」にしていた
+  - `statementType="CALLABLE"` の文でよく書く `{call proc(?)}` を構文解析できず、エラーにしていた
+  - データを書き換える `WITH moved AS (DELETE FROM src ...) INSERT INTO dst ...` で、Java の内部のエラー文（ClassCastException）を表示した。推定でも、`src` を「作る」テーブルにし、WITH の名前 `moved` もテーブルにしていた
+  - 構文解析できない SQL の推定で、`ON DUPLICATE KEY UPDATE v = ...` の `v` や `FOR UPDATE NOWAIT` の `NOWAIT` をテーブルにしていた
+  - Java 22 の名前の無い変数（`catch (Exception _)`）を書いたファイルを解析できず、ファイルの中の呼び出しをすべて落としていた
+  - `var m = userMapper;` のように、ほかの変数やフィールドを入れた `var` の変数からの呼び出しを、呼び出し元の検索と影響範囲で見つけていなかった。`for (var m : mappers)` も同じだった
+  - `session.selectOne(UserMapper.class.getName() + ".find")` のように `Class` の名前で組み立てた文の id を読んでいなかった
+  - `String.format`、`String.join`、`StringBuilder` で組み立てて SqlSession に渡す文の id を読んでいなかった。共通の DAO が `String.format("%s.%s", NS, id)` で組み立てる id も同じだった
+
+## 2026-12-06 CRUD の判定と文の id の評価のセルフレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 直前の「CRUD の判定と新しい Java の書き方のレビュー」で変えたところ（`TableExtractor` の推定、`SqlAnalyzer` の CREATE、DROP、SELECT INTO、`{call}` の扱い、`JavaSources` の `_` の置き換え、`Declarations` の `var` の型、`ExprEvaluator` と `CallerFinder` の文の id の評価）と README の該当する説明。SQL 19 通りを作って確かめ、`Class` の名前のメソッドの値は JDK 21 で動かして確かめた。直前のレビューより前の回で変えたところ（影響範囲の入口、`${...}` の値、画面）は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 5 件。5 件を直した（この記録と同じコミット）
+  - 構文解析できない SQL の推定で、`SELECT id, is_delete FROM t` の `t` を「削除する」テーブルにしていた。直前の語が `DELETE` で終わるかだけを見ていたため。`pre_merge INTO x` の `x` も同じ理由で「作る」に加えて「更新する」にしていた
+  - 構文解析できない `DROP TABLE a, b`（JSqlParser は複数のテーブルを読めない）と `TRUNCATE` で、テーブルを 1 つも出していなかった
+  - `DROP INDEX idx` の索引の名前を、読むテーブルとして出していた。`DROP VIEW` のビューも「読む」にしていた
+  - `Outer.Inner.class.getTypeName()` を `n.m.Outer.Inner` にしていた。Java は `getName()` と同じく `n.m.Outer$Inner` を返すので、文の呼び出しを見つけていなかった
+  - 共通の DAO の namespace を読むところで、`mapper.getTypeName()` を読んでいなかった
+
+## 2026-12-06 列の判定と呼び出しを書く場所のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 列の判定（`ColumnUsages`）、呼び出し元の検索と影響範囲での式の型の決め方（`Declarations`、`CallerFinder`、`CallGraph`）、フィールドの初期値の扱い（`CallGraph`、`CallerFinder`）、README の該当する説明。列の書き方 65 通り（`${...}` を含むもの 9 通りを含む）と、mapper を呼ぶ場所と書き方 37 通りを作って確かめた。CRUD の判定、Provider、画面の表示は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 6 件。6 件を直した（この記録と同じコミット）。JOIN、副問い合わせ、WITH、`LATERAL`、`CROSS APPLY`、`USING`、ウィンドウ関数、MERGE、複数テーブルの UPDATE、無名クラス、ローカルクラス、enum の定数の本体、レコードのコンパクトコンストラクター、`Optional`、メソッド参照、switch 式には指摘なし。`FOR UPDATE OF t.v` の列と、`INTERVAL ${days} DAY` のように値を受け取る `${...}` は直していない（前者は使う人が探す列ではなく、後者は `${...}` が列か値かを SQL から決められないため）
+  - `SELECT u.name AS n ... ORDER BY n` のように ORDER BY に別名を書いた文で、`users.name` を ORDER BY の列に数えていなかった。別名が列の名前と同じ `SELECT name AS name ... ORDER BY name` も同じだった
+  - `ORDER BY 2` や `GROUP BY 1` のように項目の番号を書いた文で、その項目の列を数えていなかった
+  - `SELECT id FROM users UNION SELECT user_id FROM orders ORDER BY id` の `id` を、テーブルの決まらない「?.id」にしていた
+  - `o instanceof UserMapper m` や `case UserMapper m ->` のパターンの変数からの呼び出しを、呼び出し元の検索と影響範囲で見つけていなかった
+  - 配列の要素（`mappers[0].find()`、可変長引数を含む）と条件演算子（`(f ? a : b).find()`）からの呼び出しを見つけていなかった
+  - ラムダやメソッド参照を入れたフィールド（`Runnable task = () -> mapper.touch();`）を `task.run()` や `executor.submit(task)` で動かす経路を、影響範囲でたどれず、コンストラクターから呼ぶ経路だけを出していた。呼び出し元の一覧ではフィールドの初期値の中の呼び出しをクラスの名前だけで表示していた
+
+## 2026-12-06 同じ名前の mapper、XML の文字コード、`${...}` の値のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: 別のモジュールにある同じ単純名の mapper の結び付け（`CallerFinder`）、mapper XML の読み込み（`MapperScanner`、`XmlLoader`）、呼び出し元が `${...}` に渡す値の読み方（`VariableTracer`）、README の該当する説明。同じ単純名の mapper を呼ぶ書き方 9 通り、文字コードと古い形式の XML 2 通り、`${...}` に値を渡す書き方 21 通りを作って確かめた。影響範囲、列の判定、画面の表示は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 8 件。7 件を直した（この記録と同じコミット）。1 件は直さない（理由: enum のメソッドの中の処理（`name().toLowerCase()`）まで値を求めるには、メソッドの中身を実行するのと同じ扱いが要るため）。同じ単純名の mapper（import、`*` の import、完全な名前、同じパッケージ、`getMapper`、文の id の文字列）には指摘なし
+  - `encoding="Shift_JIS"` と宣言した mapper XML の `①` のような機種依存文字を、Java の Shift_JIS で読んで文字化けさせていた。その文字で検索しても見つからなかった
+  - iBATIS 2 の SQL マップ（`<sqlMap>`）を、警告を出さずに読み飛ばしていた
+  - enum の型の変数を使う `kind.name()` の値を「値が決まらない」にしていた
+  - switch 式（`switch (k) { case 1 -> "x1"; default -> "x2"; }`）で決める値を読んでいなかった
+  - `if` と `else` で値を入れるローカル変数を「値が決まらない」にしていた
+  - 同じクラスの `private` のメソッドが返す定数を読んでいなかった
+  - `String.format("log_%d", 2024)` の値を読んでいなかった
+  - `Kind.ARCHIVE.table()` のように enum のメソッドが返す値（直していない）
+
+## 2026-12-06 MyBatis Generator の文、推定するテーブル、継承した mapper のレビュー
+
+- 観点: 技術的な正しさ（漏れと誤った結果）、横展開、日本語の表記
+- 範囲: MyBatis Generator が作る mapper XML（`*ByExample` などの 7 文）と MyBatis Dynamic SQL の mapper（`SqlProviderAdapter` と default メソッド）の読み込みと呼び出し元（`SqlAnalyzer`、`JavaMapperReader`、`CallerFinder`）、構文解析できない SQL のテーブルの推定（`TableExtractor`）、継承元のインターフェースに書いたアノテーションの文、`${...}` の値の詳細と呼び出しの流れの文言（`VariableTracer`、`app.js`）、README の該当する説明。画面は前回の変更の確認（影響範囲のフィールドのラムダ、`${...}` の値の表示）だけで、今回の変更のあとは開いていない。CRUD 表と列の使われ方の表の集計は対象外にした
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 6 件。5 件を直した（この記録と同じコミット）。1 件は直さない（理由: 呼び出し元と影響範囲は、継承した mapper からの呼び出しも継承元の文の呼び出しとして見つけている。文を mapper ごとに分けるには、呼び出し元の結び付け方を変える必要がある。README の制限に書いた）
+  - MyBatis Generator の `selectByExample` で、`${criterion.condition} #{criterion.value}` と `order by ${orderByClause}` を含む分岐を構文解析できず、「4 通りの SQL のうち 2 通りは解析できませんでした」と表示していた
+  - 構文解析できない SQL のテーブルの推定で、`--` と `/* */` のコメントや、`'FROM x'` のような文字列の中の名前をテーブルにしていた
+  - MyBatis Dynamic SQL の mapper の default メソッドが `this::selectMany` で呼ぶ文に、呼び出し元と影響範囲の経路が無かった
+  - `SqlProviderAdapter` を使う文に「Provider のクラス SqlProviderAdapter のソースがフォルダの中に見つかりません」と表示していた。SQL は呼び出し元が Java で組み立てるので、その理由を表示するようにした
+  - `${...}` の値の詳細の「〜の値はたどりません。」と、呼び出しの流れの「ここから先はたどりません。」を、その箇所でたどっていないことが伝わるように「たどっていません。」に改めた（利用者の指摘）
+  - 継承元のインターフェースに書いたアノテーションの文を、MyBatis は継承した mapper ごとに登録するが、ここでは継承元の文として 1 つだけ表示している（直していない）

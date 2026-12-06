@@ -16,6 +16,7 @@ import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.BooleanLiteralExpr;
 import com.github.javaparser.ast.expr.CastExpr;
 import com.github.javaparser.ast.expr.CharLiteralExpr;
+import com.github.javaparser.ast.expr.ClassExpr;
 import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.EnclosedExpr;
 import com.github.javaparser.ast.expr.Expression;
@@ -26,6 +27,7 @@ import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.NullLiteralExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
+import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.TextBlockLiteralExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithSimpleName;
@@ -55,11 +57,36 @@ final class ExprEvaluator {
             "stripTrailing");
     private static final Set<String> APPEND_METHODS = Set.of("append", "add");
 
-    /** 評価する場所。method はメソッドの中のローカル変数を探すときに使う（無ければ null）。 */
-    record Ctx(CompilationUnit unit, TypeDeclaration<?> type, MethodDeclaration method) {
-        Ctx withMethod(MethodDeclaration m) {
-            return new Ctx(unit, type, m);
+    /**
+     * 評価する場所。method はメソッドの中のローカル変数を探すときに使う（無ければ null）。
+     * receiver は this の実際のクラス（Provider に指定したクラスなど）。親クラスのメソッドを評価しているときも、
+     * this.table() や table() は Java と同じく receiver のクラスから探す（子クラスで上書きしたメソッドを使う）。
+     * null なら type と同じ。
+     */
+    record Ctx(CompilationUnit unit, TypeDeclaration<?> type, MethodDeclaration method,
+               JavaSources.TypeLocation receiver) {
+        Ctx(CompilationUnit unit, TypeDeclaration<?> type, MethodDeclaration method) {
+            this(unit, type, method, null);
         }
+
+        Ctx withMethod(MethodDeclaration m) {
+            return new Ctx(unit, type, m, receiver);
+        }
+    }
+
+    /**
+     * owner に書いたメソッド md を、呼び出し m から評価する場所。型の名前で呼ぶ static メソッドは、その型を this にする。
+     * this のメソッドとして呼んだものは、呼んだ側の this のクラスを引き継ぐ
+     */
+    Ctx calleeCtx(MethodCallExpr m, Ctx ctx, JavaSources.TypeLocation owner, MethodDeclaration md) {
+        if (!callsOwnMethod(m)) {
+            return new Ctx(owner.unit(), owner.type(), md);
+        }
+        JavaSources.TypeLocation self = ctx.receiver();
+        if (self == null && ctx.type() != null) {
+            self = sources.locate(ctx.unit(), ctx.type()).orElse(null);
+        }
+        return new Ctx(owner.unit(), owner.type(), md, self);
     }
 
     private final JavaSources sources;
@@ -207,6 +234,14 @@ final class ExprEvaluator {
                 }
             }
         }
+        // UserMapper.class.getName() は、mapper の namespace を組み立てるのによく使う
+        if (scope.isPresent() && scope.get() instanceof ClassExpr ce && args.isEmpty() && CLASS_NAMES.contains(name)) {
+            Optional<JavaSources.TypeLocation> type = resolveType(ce.getType().asString(), ctx);
+            if (type.isPresent()) {
+                return className(type.get(), name);
+            }
+            return unknown(m);
+        }
         if (scope.isPresent()) {
             Expression root = rootOf(m);
             if (root instanceof NameExpr rootName && ctx.method() != null
@@ -274,16 +309,17 @@ final class ExprEvaluator {
             if (name.equals("append") && args.size() == 1) {
                 return eval(scope.get(), ctx) + eval(args.get(0), ctx);
             }
-            if (!(scope.get() instanceof ThisExpr)) {
-                return unknown(m);
-            }
         }
-        // 同じクラスのメソッド（SQL の一部を組み立てる補助のメソッドなど）
-        if (ctx.type() == null) {
-            return unknown(m);
-        }
-        for (MethodDeclaration md : ctx.type().getMethodsByName(name)) {
-            if (md.getParameters().size() == args.size() && md.getBody().isPresent()) {
+        // SQL の一部を組み立てる補助のメソッド。同じクラスと外側のクラス、親クラス、static import したメソッドと、
+        // SqlUtils.where(...) のように型の名前で呼ぶ、ほかのクラスの static メソッドを読む
+        List<JavaSources.TypeLocation> owners = methodOwners(m, ctx);
+        for (JavaSources.TypeLocation owner : owners) {
+            for (MethodDeclaration md : owner.type().getMethodsByName(name)) {
+                boolean byTypeName = scope.isPresent() && !(scope.get() instanceof ThisExpr)
+                        && !(scope.get() instanceof SuperExpr);
+                if (md.getParameters().size() != args.size() || md.getBody().isEmpty() || byTypeName && !md.isStatic()) {
+                    continue;
+                }
                 // build("users") のように渡した値を、呼ばれたメソッドの引数の値にする
                 Map<String, String> bound = new HashMap<>();
                 for (int i = 0; i < args.size(); i++) {
@@ -293,7 +329,7 @@ final class ExprEvaluator {
                 overrides.clear();
                 overrides.putAll(bound);
                 try {
-                    return evalMethod(md, ctx.withMethod(md));
+                    return evalMethod(md, calleeCtx(m, ctx, owner, md));
                 } finally {
                     overrides.clear();
                     overrides.putAll(saved);
@@ -301,6 +337,137 @@ final class ExprEvaluator {
             }
         }
         return unknown(m);
+    }
+
+    private static final Set<String> CLASS_NAMES = Set.of("getName", "getCanonicalName", "getTypeName", "getSimpleName");
+
+    /**
+     * Class の名前のメソッドの値。getName と getTypeName はクラスの中のクラスを $ でつなぎ（com.example.Outer$Inner）、
+     * getCanonicalName は . でつなぐ
+     */
+    private static String className(JavaSources.TypeLocation loc, String method) {
+        if (method.equals("getSimpleName")) {
+            return loc.type().getNameAsString();
+        }
+        List<String> names = new ArrayList<>();
+        Node n = loc.type();
+        while (n != null) {
+            if (n instanceof TypeDeclaration<?> td) {
+                names.add(0, td.getNameAsString());
+            }
+            n = n.getParentNode().orElse(null);
+        }
+        String pkg = loc.unit().getPackageDeclaration().map(p -> p.getNameAsString() + ".").orElse("");
+        return pkg + String.join(method.equals("getCanonicalName") ? "." : "$", names);
+    }
+
+    /** bound が null でなければ、その値を引数の値にして評価する */
+    String evalBound(Expression e, Ctx ctx, Map<String, String> bound) {
+        if (bound == null) {
+            return eval(e, ctx);
+        }
+        Map<String, String> saved = new HashMap<>(overrides);
+        overrides.clear();
+        overrides.putAll(bound);
+        try {
+            return eval(e, ctx);
+        } finally {
+            overrides.clear();
+            overrides.putAll(saved);
+        }
+    }
+
+    /** this.f() や f() のように、自分のメソッドとして呼んでいれば true（型の名前で呼ぶものは static だけを読む） */
+    boolean callsOwnMethod(MethodCallExpr m) {
+        return m.getScope().isEmpty() || m.getScope().get() instanceof ThisExpr || m.getScope().get() instanceof SuperExpr;
+    }
+
+    /** 呼び出したメソッドを探す型を、探す順に並べる */
+    List<JavaSources.TypeLocation> methodOwners(MethodCallExpr m, Ctx ctx) {
+        List<JavaSources.TypeLocation> out = new ArrayList<>();
+        Optional<Expression> scope = m.getScope();
+        if (scope.isPresent() && !(scope.get() instanceof ThisExpr) && !(scope.get() instanceof SuperExpr)) {
+            // 型の名前（SqlUtils、com.example.SqlUtils、Outer.Inner）で呼ぶ static メソッドだけを読む。変数は除く
+            String text = scope.get().toString();
+            boolean typeName = (scope.get() instanceof NameExpr || scope.get() instanceof FieldAccessExpr)
+                    && Character.isUpperCase(text.charAt(text.lastIndexOf('.') + 1))
+                    && !(scope.get() instanceof NameExpr n && isVariable(n.getNameAsString(), ctx));
+            if (typeName) {
+                resolveType(text, ctx).ifPresent(t -> addWithParents(t, out));
+            }
+            return out;
+        }
+        if (scope.isPresent() && scope.get() instanceof SuperExpr) {
+            // super.f() は、メソッドを書いたクラスの親クラスから探す
+            if (ctx.type() instanceof ClassOrInterfaceDeclaration c && !c.getExtendedTypes().isEmpty()) {
+                resolveType(c.getExtendedTypes(0).getNameWithScope(), ctx).ifPresent(t -> addWithParents(t, out));
+            }
+            return out;
+        }
+        // this のクラス（子クラスで上書きしたメソッド）から探し、次にメソッドを書いたクラスと外側のクラスを探す
+        if (ctx.receiver() != null) {
+            addWithParents(ctx.receiver(), out);
+        }
+        if (ctx.type() != null) {
+            TypeDeclaration<?> t = ctx.type();
+            while (t != null) {
+                Optional<JavaSources.TypeLocation> loc = sources.locate(ctx.unit(), t);
+                if (loc.isPresent()) {
+                    addWithParents(loc.get(), out);
+                } else {
+                    out.add(new JavaSources.TypeLocation(null, ctx.unit(), t));
+                }
+                t = t.getParentNode().filter(TypeDeclaration.class::isInstance)
+                        .map(n -> (TypeDeclaration<?>) n).orElse(null);
+            }
+        }
+        if (scope.isEmpty() && ctx.unit() != null) {
+            for (ImportDeclaration imp : ctx.unit().getImports()) {
+                String full = imp.getNameAsString();
+                String name = m.getNameAsString();
+                if (!imp.isStatic() || !imp.isAsterisk() && !full.endsWith("." + name)) {
+                    continue;
+                }
+                String typeName = imp.isAsterisk() ? full : full.substring(0, full.length() - name.length() - 1);
+                resolveType(typeName, new Ctx(ctx.unit(), null, null)).ifPresent(t -> addWithParents(t, out));
+            }
+        }
+        return out;
+    }
+
+    private boolean isVariable(String name, Ctx ctx) {
+        if (overrides.containsKey(name)) {
+            return true;
+        }
+        if (ctx.method() != null && (findLocal(name, ctx.method()).isPresent() || ctx.method().getParameters().stream()
+                .anyMatch(p -> p.getNameAsString().equals(name)))) {
+            return true;
+        }
+        for (TypeDeclaration<?> t = ctx.type(); t != null; t = t.getParentNode().filter(TypeDeclaration.class::isInstance)
+                .map(n -> (TypeDeclaration<?>) n).orElse(null)) {
+            if (t.getFieldByName(name).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 型と、その親クラス（extends）をたどって足す */
+    private void addWithParents(JavaSources.TypeLocation start, List<JavaSources.TypeLocation> out) {
+        JavaSources.TypeLocation t = start;
+        for (int i = 0; t != null && i < 10; i++) {
+            final TypeDeclaration<?> type = t.type();
+            if (out.stream().anyMatch(o -> o.type() == type)) {
+                return;
+            }
+            out.add(t);
+            JavaSources.TypeLocation next = null;
+            if (type instanceof ClassOrInterfaceDeclaration c && !c.getExtendedTypes().isEmpty()) {
+                next = resolveType(c.getExtendedTypes(0).getNameWithScope(), new Ctx(t.unit(), type, null))
+                        .orElse(null);
+            }
+            t = next;
+        }
     }
 
     private static boolean looksLikeCollection(Expression e) {

@@ -25,8 +25,10 @@ const ui = {
   colSort: { key: 'total', desc: true },
   schema: null,         // 読み込んだ文に出てくるテーブルと列（条件を組み立てるときの候補）
   appState: null,
-  pane: 'sql',          // 右の欄のタブ: sql | source
-  src: null,            // ソースのタブに表示しているファイル
+  pane: 'sql',          // 右の欄のタブ: sql | flow | source
+  flow: null,           // 呼び出しの流れのタブに表示している文と、開いた段
+  flowRoute: null,      // 影響範囲から、呼び出しの流れのタブで開くように頼まれた経路
+  src: null,           // ソースのタブに表示しているファイル
   srcHist: [],          // ソースのタブで表示した場所（{ path, line, word, scrollTop, defs }）。戻る・進むに使う
   srcPos: -1,
 };
@@ -514,7 +516,8 @@ function renderColumns() {
 
 // 経路の上の端の種類。入口の種類（サーバーの CallGraph.EntryKind）のあとに、入口でないものを並べる
 const IMPACT_GROUPS = [
-  ['HTTP', 'API'], ['SCHEDULED', '定期実行'], ['LISTENER', 'イベント'], ['MAIN', 'main'], ['TEST', 'テスト'],
+  ['HTTP', 'API'], ['SCHEDULED', '定期実行'], ['BATCH', 'バッチ'], ['LISTENER', 'イベント'], ['STARTUP', '起動時'],
+  ['MAIN', 'main'], ['TEST', 'テスト'],
   ['NO_CALLER', '呼び出し元が見つからないメソッド'], ['DEPTH', '深さの上限でたどるのをやめたメソッド'],
 ];
 let impactSeq = 0;
@@ -603,7 +606,8 @@ function renderImpact() {
   for (const [kind, label] of IMPACT_GROUPS) {
     const tops = groups.get(kind);
     if (!tops.length) continue;
-    body.push(el('h3', { class: 'imp-h', text: `${label}（${tops.length}）` }));
+    const privates = kind === 'NO_CALLER' ? tops.filter((t) => r.methods[t.method].private).length : 0;
+    body.push(el('h3', { class: 'imp-h', text: `${label}（${tops.length}${privates ? `、うち private ${privates}` : ''}）` }));
     body.push(el('div', { class: 'imp-tops' }, ...tops.map((t) => impactTop(r, t))));
   }
   const orphans = impactStatementsWithoutCallers(r);
@@ -636,11 +640,22 @@ function impactMultiBadge(n) {
   return n >= 2 ? el('span', { class: 'imp-multi', text: `実装 ${n} 個`, 'data-tip': IMPACT_MULTI_TIP }) : null;
 }
 
+const IMPACT_PRIVATE_NOTE = '同じクラスの中からしか呼べないので、呼び出し元が見つからなければ、使われていない'
+  + '（デッドコードの）可能性が高いです。ただし、直列化の readObject のように JVM が呼ぶメソッドや、'
+  + 'フレームワークがアノテーションを見てリフレクションで呼ぶメソッドは、コードに呼び出しが無くても呼ばれます。';
+const IMPACT_PRIVATE_TIP = `private のメソッドです。${IMPACT_PRIVATE_NOTE}`;
+
+/** 呼び出し元が見つからない private のメソッドの印 */
+function impactPrivateBadge(m) {
+  return m.private ? el('span', { class: 'imp-private', text: 'private', 'data-tip': IMPACT_PRIVATE_TIP }) : null;
+}
+
 /**
  * 「A → B → 文」の形の経路の文字列。実装が複数ある呼び出しは「→（実装 2 個）」と書く。
- * via（resultMap のネストした select でこの文を実行する文）があれば「A → B → via（resultMap） → 文」と書く
+ * via（resultMap のネストした select でこの文を実行する文）があれば「A → B → via（resultMap） → 文」と書く。
+ * note（B がこの文を呼ぶとは限らない理由）があれば、B のあとの矢印を「→（namespace 不明）」にする
  */
-function impactRouteText(r, path, statement, via) {
+function impactRouteText(r, path, statement, via, note) {
   let text = '';
   path.forEach((id, i) => {
     if (i > 0) {
@@ -649,8 +664,22 @@ function impactRouteText(r, path, statement, via) {
     }
     text += r.methods[id].name;
   });
-  if (via) text += ` → ${via}（resultMap）`;
-  return `${text} → ${statement}`;
+  let arrow = note ? ` →（${note}） ` : ' → ';
+  if (via) {
+    text += `${arrow}${via}（resultMap）`;
+    arrow = ' → ';
+  }
+  return `${text}${arrow}${statement}`;
+}
+
+const IMPACT_NOTE_TIP = '共通の DAO が文の id の前に付ける namespace を、ソースから決められませんでした。'
+  + '漏れを防ぐため、同じ id の文をすべて、この呼び出しの呼び出し先の候補にしています。この文を呼ぶとは限りません。';
+const IMPACT_NOTE_NOTE = '共通の DAO が文の id の前に付ける namespace をソースから決められなかったので、'
+  + '同じ id の文をすべて呼び出し先の候補にした呼び出しです。その文を呼ぶとは限りません。';
+
+/** 呼び出しが文を呼ぶとは限らないときの印（namespace 不明） */
+function impactNoteBadge(note) {
+  return note ? el('span', { class: 'imp-multi', text: note, 'data-tip': IMPACT_NOTE_TIP }) : null;
 }
 
 /** 経路の上の端の 1 行。開くと、そこから文までの経路を表示する */
@@ -664,6 +693,7 @@ function impactTop(r, t) {
     el('summary', {},
       ...head,
       impactMethodButton(m),
+      t.kind === 'NO_CALLER' ? impactPrivateBadge(m) : null,
       el('span', { class: 'imp-count', text: `文 ${statements.size} 件` })),
     el('ul', { class: 'imp-routes' }, ...t.routes.map((route) => {
       const s = r.statementByIdx.get(route.idx);
@@ -676,8 +706,14 @@ function impactTop(r, t) {
         }
         parts.push(impactMethodButton(r.methods[id]));
       });
+      if (route.note) parts.push(el('span', { class: 'imp-arrow', text: '→' }), impactNoteBadge(route.note));
       if (route.via) parts.push(el('span', { class: 'imp-arrow', text: '→' }), impactViaBadge(route.via));
       parts.push(el('span', { class: 'imp-arrow', text: '→' }), impactStatementButton(s));
+      parts.push(el('button', {
+        type: 'button', class: 'linkish imp-flow', text: 'コードを読む',
+        'data-tip': 'この経路のメソッドのコードを、詳細の欄の「呼び出しの流れ」のタブに、文に近いメソッドから順に並べます。',
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); openFlowRoute(route.idx, route.path, route.via); },
+      }));
       return el('li', {}, ...parts);
     })));
 }
@@ -710,7 +746,7 @@ function impactStatementButton(s) {
     type: 'button', class: 'imp-stmt',
     'data-tip': `${s.fullId}\n${s.file}:${s.line}\n押すと、この文を「SQL」のタブに表示します。`,
     act: { kind: 'statement', idx: s.idx, fullId: s.fullId, path: s.file, click: 'show' },
-    onclick: (e) => { e.preventDefault(); e.stopPropagation(); select(s.idx); },
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); select(s.idx, true); },
   }, el('span', { class: 'badge t-' + s.type, text: s.type }), el('span', { class: 'mono', text: ' ' + shortStatementId(s.fullId) }));
 }
 
@@ -725,9 +761,10 @@ function impactStatementTree(r, s) {
     const list = el('ul', { class: 'imp-children' });
     for (const c of s.callers) {
       if (c.method < 0) {
-        list.append(el('li', { class: 'imp-leaf', text: `${c.file}:${c.line}（メソッドの外）` }));
+        list.append(el('li', { class: 'imp-leaf' }, `${c.file}:${c.line}（メソッドの外）`, impactNoteBadge(c.note)));
       } else {
-        list.append(el('li', {}, impactMethodTree(r, c.method, c.line, new Set()), c.via ? impactViaBadge(c.via) : null));
+        list.append(el('li', {}, impactMethodTree(r, c.method, c.line, new Set()), impactNoteBadge(c.note),
+          c.via ? impactViaBadge(c.via) : null));
       }
     }
     if (!s.callers.length) list.append(el('li', { class: 'imp-leaf', text: 'Java のコードに呼び出し元が見つかりません。' }));
@@ -744,7 +781,8 @@ function impactMethodTree(r, id, line, ancestors, alternatives) {
   const multi = impactMultiBadge(alternatives || 0);
   const where = el('span', { class: 'imp-where mono', text: `${m.file.split(/[\\/]/).pop()}:${line}` });
   if (!callers.length || ancestors.has(id)) {
-    return el('div', { class: 'imp-leafnode' }, impactMethodButton(m, line), badge, multi, where,
+    const dead = !callers.length && !m.entry ? impactPrivateBadge(m) : null;
+    return el('div', { class: 'imp-leafnode' }, impactMethodButton(m, line), badge, dead, multi, where,
       el('span', { class: 'imp-count', text: ancestors.has(id) ? '（くり返し）' : m.entry ? '' : '呼び出し元なし' }));
   }
   const node = el('details', { class: 'imp-node' },
@@ -770,17 +808,22 @@ function impactMarkdown(r) {
   const groups = impactGroups(r);
   const stmt = (idx) => r.statementByIdx.get(idx);
   let multi = false;
+  let privates = false;
+  let notes = false;
   for (const [kind, label] of IMPACT_GROUPS) {
     const tops = groups.get(kind);
     if (!tops.length) continue;
     lines.push('', `## ${label}`, '');
     for (const t of tops) {
       const m = r.methods[t.method];
-      lines.push(`- ${m.entry ? `\`${m.entry.label}\` ` : ''}${m.name}（${normPath(m.file)}:${m.line}）`);
+      const priv = kind === 'NO_CALLER' && m.private ? ' private' : '';
+      if (priv) privates = true;
+      lines.push(`- ${m.entry ? `\`${m.entry.label}\` ` : ''}${m.name}${priv}（${normPath(m.file)}:${m.line}）`);
       for (const route of t.routes) {
         const s = stmt(route.idx);
-        const path = impactRouteText(r, route.path, s.fullId, route.via);
+        const path = impactRouteText(r, route.path, s.fullId, route.via, route.note);
         if (path.includes('→（実装')) multi = true;
+        if (route.note) notes = true;
         lines.push(`  - ${s.type} \`${s.fullId}\`: ${path}`);
       }
     }
@@ -790,9 +833,86 @@ function impactMarkdown(r) {
     lines.push('', '## 呼び出し元が見つからない文', '');
     for (const s of orphans) lines.push(`- ${s.type} \`${s.fullId}\`（${normPath(s.file)}:${s.line}）`);
   }
-  if (multi) lines.push('', `※「→（実装 N 個）」は、${IMPACT_MULTI_TIP}`);
+  const tree = impactTreeMarkdown(r);
+  lines.push('', '## 文から呼び出し元へ', '', ...tree.lines);
+  if (multi || tree.multi) lines.push('', `※「実装 N 個」は、${IMPACT_MULTI_TIP}`);
+  if (notes || tree.notes) lines.push('', `※「namespace 不明」は、${IMPACT_NOTE_NOTE}`);
+  if (privates || tree.privates) lines.push('', `※ private と書いたメソッドは、${IMPACT_PRIVATE_NOTE}`);
+  if (tree.cut) lines.push('', `※「文から呼び出し元へ」は行が多いので、${MAX_MD_TREE_LINES.toLocaleString()} 行で打ち切りました。`);
   if (r.truncated) lines.push('', `※ ${impactLimitNote(r)}`);
   return lines.join('\n') + '\n';
+}
+
+// Markdown に書く「文から呼び出し元へ」の行の数の上限
+const MAX_MD_TREE_LINES = 3000;
+
+/**
+ * 「文から呼び出し元へ」の木を、Markdown の入れ子のリストにする。画面の木と同じく、文を呼び出しているメソッドから
+ * 1 段ずつ呼び出し元をたどる。1 つの文の木で 2 回目に出てきたメソッドは、行は書くが、その呼び出し元は書かない
+ */
+function impactTreeMarkdown(r) {
+  const out = { lines: [], multi: false, privates: false, notes: false, cut: false };
+  const push = (depth, text) => {
+    if (out.lines.length >= MAX_MD_TREE_LINES) {
+      out.cut = true;
+      return false;
+    }
+    out.lines.push(`${'  '.repeat(depth)}- ${text}`);
+    return true;
+  };
+  // path は、このメソッドが呼んでいる側の、文に近いメソッドまで
+  // note は、文を呼ぶメソッド（1 段目）がこの文を呼ぶとは限らない理由
+  const node = (id, line, depth, path, alternatives, via, done, note) => {
+    const m = r.methods[id];
+    if (!m) return push(depth, '（上限に来たので、たどっていません）');
+    const callers = m.callers || [];
+    const marks = [];
+    if (note) {
+      marks.push(note);
+      out.notes = true;
+    }
+    if (alternatives >= 2) {
+      marks.push(`実装 ${alternatives} 個`);
+      out.multi = true;
+    }
+    let expand = false;
+    if (path.includes(id)) {
+      marks.push('くり返し');
+    } else if (!callers.length) {
+      if (!m.entry && m.private) {
+        marks.push('private');
+        out.privates = true;
+      }
+      if (!m.entry) marks.push('呼び出し元なし');
+    } else if (done.has(id)) {
+      marks.push('呼び出し元は上と同じ');
+    } else {
+      done.add(id);
+      expand = true;
+    }
+    const text = `${m.entry ? `\`${m.entry.label}\` ` : ''}${m.name}（${normPath(m.file)}:${line}）`
+      + `${via ? ` → \`${via}\`（resultMap）` : ''}${marks.length ? `（${marks.join('、')}）` : ''}`;
+    if (!push(depth, text)) return false;
+    if (!expand) return true;
+    for (const c of callers) {
+      if (!node(c.method, c.line, depth + 1, [...path, id], c.alternatives || 0, '', done)) return false;
+    }
+    return true;
+  };
+  for (const s of r.statements) {
+    if (!push(0, `${s.type} \`${s.fullId}\`（${normPath(s.file)}:${s.line}）`)) break;
+    const done = new Set();
+    let ok = s.callers.length ? true : push(1, '呼び出し元が見つからない');
+    for (const c of s.callers) {
+      if (c.note) out.notes = true;
+      ok = c.method < 0 ? push(1, `${normPath(c.file)}:${c.line}（メソッドの外）${c.via ? ` → \`${c.via}\`（resultMap）` : ''}`
+        + `${c.note ? `（${c.note}）` : ''}`)
+        : node(c.method, c.line, 1, [], 0, c.via || '', done, c.note || '');
+      if (!ok) break;
+    }
+    if (!ok) break;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- 条件を組み立てる
@@ -835,6 +955,11 @@ function splitTerms(q) {
     } else {
       cur += c;
     }
+  }
+  // 閉じていない "（入力の途中）は、無いものとして扱う
+  if (quoted) {
+    const open = cur.lastIndexOf('"');
+    cur = cur.slice(0, open) + cur.slice(open + 1);
   }
   if (cur) terms.push(cur);
   return terms;
@@ -1219,13 +1344,15 @@ function renderResults(r) {
           shortNs ? el('span', { class: 'ns', text: shortNs }) : null),
         el('span', { class: 'loc', title: h.file + ':' + h.line, text: fileName + ':' + h.line })),
       snippet,
-      resultTags(h));
+      resultTags(h),
+      varTags(h));
   });
   if (r.truncated) {
     items.push(el('li', { class: 'more', text: `ほかに ${r.total - hits.length} 件あります。検索語を足して絞り込むか、CSV に出力してください。` }));
   }
   list.replaceChildren(...items);
   setListView(ui.listView);
+  loadDeepValues();
 
   const stillThere = hits.some((h) => h.idx === ui.selectedIdx);
   if (stillThere) {
@@ -1297,6 +1424,251 @@ function resultTags(h) {
   return row.childNodes.length ? row : null;
 }
 
+/** 一覧の行の、${...} に入る値の札の行。札が多くても読めるように、折り返して並べる */
+function varTags(h) {
+  if (!h.vars || !h.vars.length) return null;
+  const tracing = h.vars.some((v) => v.trace && !v.deep);
+  return el('div', { class: 'r4' }, ...h.vars.map((v) => varTag(h.idx, v)),
+    tracing ? el('span', {
+      class: 'var-pending', text: 'さかのぼり中…',
+      'data-tip': '引数をそのまま渡している呼び出し元があるので、その呼び出し元をさかのぼって値を探しています。',
+    }) : null);
+}
+
+let deepSeq = 0;
+
+/**
+ * 一覧の行の ${...} のうち、引数をそのまま渡している呼び出し元があるものは、呼び出し元をさかのぼった値を
+ * サーバーに聞き、札を差し替える。サーバーが呼び出しの木を作り終えるまで、少し待って聞き直す
+ */
+async function loadDeepValues() {
+  const seq = ++deepSeq;
+  const idxs = ui.hits.filter((h) => h.vars && h.vars.some((v) => v.trace && !v.deep)).map((h) => h.idx);
+  if (!idxs.length || (ui.appState && ui.appState.traceVariables === false)) return;
+  for (let i = 0; i < 300; i++) {
+    let r;
+    try {
+      r = await api('varvalues', { gen: ui.generation, idxs: idxs.join(',') });
+    } catch (e) {
+      // 「さかのぼり中」のまま残さない
+      if (seq === deepSeq) applyDeepValues({}, true);
+      return;
+    }
+    if (seq !== deepSeq) return;
+    if (!r.pending) {
+      applyDeepValues(r.vars, !!(r.off || r.failed));
+      return;
+    }
+    await new Promise((ok) => setTimeout(ok, 1000));
+    if (seq !== deepSeq) return;
+  }
+  applyDeepValues({}, true);
+}
+
+/** stop は、さかのぼるのをやめたとき（設定でやめたときや、呼び出しの木を作れなかったとき） */
+function applyDeepValues(vars, stop) {
+  for (const h of ui.hits) {
+    if (stop && h.vars) {
+      // 「さかのぼり中」を消す
+      h.vars = h.vars.map((v) => ({ ...v, trace: false }));
+    } else if (vars[h.idx]) {
+      h.vars = vars[h.idx];
+    } else {
+      continue;
+    }
+    const li = $('results').querySelector(`li[data-idx="${h.idx}"]`);
+    const old = li && li.querySelector('.r4');
+    if (old) old.replaceWith(varTags(h));
+    if (h.idx === ui.selectedIdx && ui.detail) renderVariableHeads(h.vars);
+  }
+}
+
+// ---------------------------------------------------------------- ${...} の値
+
+/** ${...} に入る値。空の文字列は、見えるように書く */
+function varValueText(x) {
+  return x === '' ? '（空）' : x;
+}
+
+/** 一覧の行に出す、${...} に入る値の札。押すと、詳細の欄でその変数の値を表示する */
+function varTag(idx, v) {
+  const shown = v.values.slice(0, 3).map(varValueText).join(' | ')
+    + (v.values.length > 3 ? ` ほか ${v.values.length - 3} 個` : '');
+  const text = '${' + v.name + '} = ' + (v.values.length ? shown + (v.open ? ' ／ 不明あり' : '') : '不明');
+  const tip = (v.values.length
+    ? (v.open
+      ? '呼び出し元が渡す定数の値です。ソースから値が決まらない呼び出し元もあります。'
+      : '呼び出し元が渡す値です。見つけた呼び出し元は、どれも定数を渡しています。')
+    : 'ソースから値が決まりません。')
+    + (v.upValues && v.upValues.length ? `
+呼び出し元をさかのぼって見つけた値: ${v.upValues.map(varValueText).join(' | ')}` : '');
+  const go = (e) => { e.stopPropagation(); revealVariable(idx, v.name); };
+  return el('span', {
+    class: 'tag var' + (v.values.length ? '' : ' open'), role: 'button', text,
+    'data-tip': `${tip}\n押すと、詳細の欄の「\${...} の値」で、呼び出し元ごとの値を表示します。`,
+    act: { kind: 'var', idx, name: v.name, values: v.values, click: 'show' },
+    onclick: go,
+  });
+}
+
+/** 詳細の欄で、文の ${...} の値の節を表示する */
+function revealVariable(idx, name) {
+  closeViewer();
+  switchPane('sql');
+  if (ui.selectedIdx !== idx || !ui.detail) {
+    ui.pendingVar = name;
+    select(idx);
+    return;
+  }
+  scrollToVariable(name);
+}
+
+function scrollToVariable(name) {
+  const box = $('d-vars');
+  if (!box) return;
+  box.open = true;
+  const row = [...box.querySelectorAll('.var')].find((x) => x.dataset.var === name) || box;
+  row.scrollIntoView({ block: 'nearest' });
+  row.classList.remove('flash');
+  void row.offsetWidth;
+  row.classList.add('flash');
+}
+
+const VAR_KIND_LABEL = { CONSTANT: '定数', PARAMETER: '引数', UNKNOWN: '不明' };
+
+/** 詳細の「${...} の値」。変数ごとに、呼び出し元が渡している値を並べる */
+function renderVariables(d) {
+  if (!d.variables || !d.variables.length) return null;
+  return el('details', { class: 'cols vars', id: 'd-vars', open: '' },
+    el('summary', {
+      text: `\${...} の値（${d.variables.length}）`,
+      'data-tip': 'SQL に残った ${...} に、呼び出し元がどの値を渡しているかです。文字列や final の定数を渡していれば、その値を表示します。'
+        + 'Map や Entity を渡しているときは、mapper を呼ぶメソッドの中で put や setter で入れた値を表示します。'
+        + 'メソッドの戻り値や、ほかのメソッドに渡した Map や Entity の中の値は、値をたどりません。',
+    }),
+    el('div', { class: 'var-list' }, ...d.variables.map(renderVariable)));
+}
+
+function renderVariable(v) {
+  const values = [...new Set(v.sites.filter((s) => s.kind === 'CONSTANT').flatMap((s) => s.values))];
+  const head = el('div', { class: 'var-head' },
+    el('code', { class: 'var-name', text: '${' + v.name + '}' }),
+    v.param ? el('span', { class: 'muted', text: `← 引数 ${v.param}` }) : null,
+    el('span', { class: 'var-values' }, ...varValueChips(values, [])));
+  // 一覧で呼び出し元をさかのぼった値を聞いてあれば、それも並べる
+  const hit = ui.hits.find((h) => h.idx === ui.selectedIdx);
+  const summary = hit && hit.vars && hit.vars.find((x) => x.name === v.name && x.deep);
+  if (summary) head.querySelector('.var-values').replaceChildren(...varValueChips(summary.values, summary.upValues));
+  return el('div', { class: 'var', 'data-var': v.name },
+    head,
+    v.note ? el('div', { class: 'var-note', text: v.note }) : null,
+    v.sites.length ? el('ul', { class: 'var-sites' }, ...v.sites.map((s) => renderVarSite(s, []))) : null);
+}
+
+/** 変数の値の札。up は、呼び出し元をさかのぼって見つけた値 */
+function varValueChips(values, up) {
+  return values.map((x) => el('code', {
+    class: 'var-value' + (up.includes(x) ? ' up' : ''), text: varValueText(x),
+    ...(up.includes(x) ? { 'data-tip': '呼び出し元をさかのぼって見つけた値です。' } : {}),
+  }));
+}
+
+/** 一覧でさかのぼった値が届いたら、詳細の欄の変数の見出しの値を差し替える */
+function renderVariableHeads(vars) {
+  for (const row of document.querySelectorAll('#d-vars .var')) {
+    const v = vars.find((x) => x.name === row.dataset.var && x.deep);
+    const box = row.querySelector('.var-values');
+    if (v && box) box.replaceChildren(...varValueChips(v.values, v.upValues));
+  }
+}
+
+/**
+ * 1 つの呼び出し元で渡している値の行。押すとソースのタブでその行を表示する。
+ * 呼び出し元のメソッドの引数をそのまま渡していれば、そのメソッドの呼び出し元をさかのぼるボタンを出す。
+ * chain は、さかのぼってきた引数（「パス:行:引数」）の並び。同じ所に戻ったら、それ以上さかのぼらない
+ */
+function renderVarSite(s, chain) {
+  const go = () => showSource({ path: s.path, line: s.line });
+  const li = el('li', {
+    class: 'var-site k-' + s.kind, role: 'button', tabindex: '0',
+    title: `${s.path}:${s.line}\nクリックすると、このファイルのこの行を表示します`,
+    act: { kind: 'site', path: s.path, line: s.line, site: s, chain, click: 'show' },
+    onkeydown: (e) => { if (e.key === 'Enter' && e.target === li) { e.preventDefault(); go(); } },
+  });
+  li.addEventListener('click', (e) => { if (!e.target.closest('button') && !e.target.closest('.var-up')) go(); });
+  const what = [el('span', { class: 'var-kind', text: VAR_KIND_LABEL[s.kind] })];
+  if (s.kind === 'CONSTANT') {
+    what.push(...s.values.map((x) => el('code', { class: 'var-value', text: varValueText(x) })));
+    if (s.originPath) {
+      what.push(el('button', {
+        type: 'button', class: 'linkish var-origin', text: `定義 ${s.originPath.split('/').pop()}:${s.originLine}`,
+        'data-tip': `${s.originPath}:${s.originLine}\n押すと、値を書いた所を表示します。`,
+        onclick: () => showSource({ path: s.originPath, line: s.originLine }),
+      }));
+    }
+  } else if (s.kind === 'PARAMETER') {
+    what.push(el('span', { class: 'var-why', text: `${s.method} の引数 ${s.detail} をそのまま渡しています。` }));
+  } else {
+    what.push(el('span', { class: 'var-why', text: s.detail }));
+  }
+  li.append(
+    el('div', { class: 'var-r1' },
+      el('span', { class: 'where mono', text: `${s.path.split('/').pop()}:${s.line}` }),
+      el('span', { class: 'method', text: s.method }),
+      s.alternatives ? impactMultiBadge(s.alternatives) : null,
+      s.expr ? el('code', { class: 'call', text: s.expr }) : null),
+    el('div', { class: 'var-r2' }, ...what));
+  if (s.kind === 'PARAMETER') {
+    const key = `${s.path}:${s.line}:${s.detail}`;
+    if (chain.includes(key)) {
+      li.append(el('div', { class: 'var-why', text: 'さかのぼってきた呼び出しに戻りました。ここでさかのぼるのをやめます。' }));
+    } else {
+      const btn = el('button', {
+        type: 'button', class: 'small var-up-btn', text: '呼び出し元をさかのぼる',
+        'data-tip': `${s.method} を呼んでいる所で、引数 ${s.detail} に渡している値を表示します。`,
+        onclick: () => traceUp(li, s, [...chain, key], btn),
+      });
+      li.querySelector('.var-r2').append(btn);
+    }
+  }
+  return li;
+}
+
+/** 引数をそのまま渡している呼び出し元から、1 段さかのぼる。もう一度押すと閉じる */
+async function traceUp(li, s, chain, btn) {
+  const shown = li.querySelector(':scope > .var-up');
+  if (shown) {
+    shown.remove();
+    btn.textContent = '呼び出し元をさかのぼる';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'さかのぼっています…';
+  let r;
+  try {
+    r = await api('trace', { gen: ui.generation, path: s.path, line: s.line, param: s.detail });
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '呼び出し元をさかのぼる';
+    toast(e.message, true);
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = 'さかのぼるのをやめる';
+  const box = el('div', { class: 'var-up' });
+  if (!r.sites.length) {
+    const entry = r.method.entry;
+    box.append(el('div', {
+      class: 'var-why',
+      text: `${r.method.name} の呼び出し元は見つかりません。`
+        + (entry ? `このメソッドは、${withParticle(entry.kindLabel, 'の')}入口（${entry.label}）です。` : ''),
+    }));
+  } else {
+    box.append(el('ul', { class: 'var-sites' }, ...r.sites.map((x) => renderVarSite(x, chain))));
+  }
+  li.append(box);
+}
+
 function renderEmpty() {
   $('results').replaceChildren();
   $('results').hidden = true;
@@ -1321,9 +1693,13 @@ function renderEmpty() {
   showDetail(null);
 }
 
-function select(idx) {
+/**
+ * 文を選んで、詳細の欄に表示する。toSql なら「SQL」のタブに切り替える。
+ * toSql でなく「呼び出しの流れ」のタブを開いているときは、そのタブのまま、選んだ文に合わせて表示し直す
+ */
+function select(idx, toSql = false) {
   ui.selectedIdx = idx;
-  switchPane('sql');
+  switchPane(ui.pane === 'flow' && !toSql ? 'flow' : 'sql');
   for (const li of $('results').children) {
     li.classList.toggle('selected', Number(li.dataset.idx) === idx);
   }
@@ -1369,11 +1745,35 @@ async function loadDetail(idx) {
   if (seq !== ui.detailSeq) return;
   ui.detail = d;
   showDetail(d);
+  if (d.callersPending) loadGraphCallers(idx, seq);
+}
+
+/** 呼び出しの木ができたら、呼び出しの木で見つけた呼び出しを、詳細の呼び出し元に足す */
+async function loadGraphCallers(idx, seq) {
+  for (let i = 0; i < 300; i++) {
+    await new Promise((ok) => setTimeout(ok, 1000));
+    if (seq !== ui.detailSeq) return;
+    let r;
+    try {
+      r = await api('callers', { idx, gen: ui.generation });
+    } catch (e) {
+      r = { pending: false, callers: [] };
+    }
+    if (seq !== ui.detailSeq || !ui.detail) return;
+    if (r.pending) continue;
+    ui.detail.callers = [...ui.detail.callers, ...r.callers];
+    ui.detail.callersPending = false;
+    const old = $('detail-body').querySelector('.callers, .callers-none');
+    if (old) old.replaceWith(renderCallers(ui.detail));
+    return;
+  }
 }
 
 function showDetail(d) {
   $('detail-empty').hidden = !!d;
   $('detail-body').hidden = !d;
+  $('flow-tab').disabled = !d;
+  if (!d && ui.pane === 'flow') switchPane('sql');
   markCurrentFile();
   if (!d) return;
   const badge = $('d-type');
@@ -1435,11 +1835,18 @@ function renderAnalysis(d) {
           ];
         }))));
   }
+  const vars = renderVariables(d);
+  if (vars) parts.push(vars);
   parts.push(renderCallers(d));
   if (d.notes.length) {
     parts.push(el('ul', { class: 'notes' }, ...d.notes.map((n) => el('li', { text: n }))));
   }
   box.replaceChildren(...parts);
+  if (ui.pendingVar) {
+    const name = ui.pendingVar;
+    ui.pendingVar = null;
+    scrollToVariable(name);
+  }
 }
 
 /** 詳細の「参照する列」の句の札。押すと、その句にその列を書いた文に絞り込む（「その他」の句は押せない） */
@@ -1574,7 +1981,7 @@ function normPath(path) {
 
 let filesSeq = 0;
 
-/** 文のあるファイルの一覧と、ファイルごとの検索に一致した文の数を取り直す */
+/** 読み込んだファイルの一覧と、ファイルごとの文の数と検索に一致した文の数を取り直す */
 async function loadFiles() {
   // 隠しているときは取らない。表示したときに取り直す
   if ($('files-pane').hidden) return;
@@ -1629,6 +2036,18 @@ function fileCountText(n) {
   return n.hits === n.total ? `文 ${n.total} 件` : `検索に一致した文 ${n.hits} 件 / 文 ${n.total} 件`;
 }
 
+/** 絞り込みのアイコン（じょうご） */
+function funnelIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M2 3h12l-4.5 5.2V13l-3-1.4V8.2z');
+  svg.append(path);
+  return svg;
+}
+
 // ファイルの一覧の印の字。無い拡張子は、拡張子の最初の字にする
 const FILE_ICON = { xml: 'X', java: 'J', properties: 'P' };
 
@@ -1640,12 +2059,13 @@ function renderFileTree() {
   const files = ui.files.filter((f) => (!filter || f.path.toLowerCase().includes(filter))
     && (!hitsOnly || f.hits > 0) && (!sqlOnly || f.total > 0));
   const rows = [];
+  // 絞り込むボタンはマウスを乗せた行の文の数の位置に、アイコンで出す（名前の幅を狭めない）
   const filterBtn = (path, what, rowAct) => el('button', {
-    type: 'button', class: 'ft-filter',
+    type: 'button', class: 'ft-filter', 'aria-label': `${what}の文に絞り込む`,
     'data-tip': `${what}の文だけを、一覧に出します。`, 'data-tip-ex': `file:${path}`,
     act: { ...rowAct, click: 'filter' },
     onclick: (e) => { e.stopPropagation(); addFilter('file', path); },
-  }, '絞り込む');
+  }, funnelIcon());
   // CSP で style 属性は使えないので、字下げの深さはスクリプトから入れる
   const indent = (row, depth) => {
     row.style.setProperty('--depth', String(depth));
@@ -1780,7 +2200,7 @@ async function showFile(path) {
   if (!data || !data.statements.length) return;
   const s = data.statements.find((x) => x.match) || data.statements[0];
   ui.view = 'file';
-  select(s.idx);
+  select(s.idx, true);
 }
 
 function initFilesPane() {
@@ -1846,18 +2266,346 @@ function initFilesPane() {
   renderFileTree();
 }
 
-// ---------------------------------------------------------------- 右の欄のタブ（SQL とソース）
+// ---------------------------------------------------------------- 右の欄のタブ（SQL、呼び出しの流れ、ソース）
 
 /** 右の欄のタブを切り替える。name は sql か source */
 function switchPane(name) {
+  if (!['sql', 'flow', 'source'].includes(name)) return;
   if (name === 'source' && !ui.src) return;
+  if (name === 'flow' && ui.selectedIdx === null) return;
   ui.pane = name;
-  for (const b of $('pane-tabs').querySelectorAll('button')) {
+  for (const b of $('pane-tabs').querySelectorAll('button[data-pane]')) {
     b.setAttribute('aria-selected', String(b.dataset.pane === name));
   }
   $('sql-pane').hidden = name !== 'sql';
+  $('flow-pane').hidden = name !== 'flow';
   $('source-pane').hidden = name !== 'source';
+  if (name === 'flow') showFlow();
   markCurrentFile();
+}
+
+// ---------------------------------------------------------------- 呼び出しの流れ
+
+// 呼び出し元が 1 つだけのときに、続けて開く段の数の上限
+const MAX_FLOW_AUTO = 20;
+let flowSeq = 0;
+
+/** 呼び出しの流れのタブを、一覧で選んだ文に合わせる。同じ文を表示していれば作り直さない */
+function showFlow() {
+  if (ui.selectedIdx === null) return;
+  const f = ui.flow;
+  if (f && f.idx === ui.selectedIdx && f.generation === ui.generation) {
+    const route = takeFlowRoute(f.idx);
+    if (route) startFlowRoute(route);
+    return;
+  }
+  loadFlow(ui.selectedIdx);
+}
+
+/**
+ * 影響範囲の経路を、呼び出しの流れのタブで開く。path は入口から文を呼ぶメソッドまでのメソッドの番号、
+ * via は resultMap のネストした select でこの文を実行する文
+ */
+function openFlowRoute(idx, path, via) {
+  ui.flowRoute = { idx, generation: ui.generation, path: [...path].reverse(), via: via || '' };
+  select(idx);
+  if (ui.pane !== 'flow') switchPane('flow');
+}
+
+/** idx の文について開くように頼まれた経路を取り出す。ほかの文の経路は捨てる */
+function takeFlowRoute(idx) {
+  const route = ui.flowRoute;
+  ui.flowRoute = null;
+  return route && route.idx === idx && route.generation === ui.generation ? route : null;
+}
+
+/** 経路の、文を呼ぶメソッドの段から開き、経路のメソッドを順に開く */
+function startFlowRoute(route) {
+  const starts = ui.flow.starts;
+  const id = route.path[0];
+  let i = starts.findIndex((n) => n.method && n.method.id === id && (n.via || '') === route.via);
+  if (i < 0) i = starts.findIndex((n) => n.method && n.method.id === id);
+  if (i >= 0) {
+    chooseFlowStart(i, route.path.slice(1));
+    return;
+  }
+  toast(FLOW_ROUTE_LOST);
+  if (starts.length) chooseFlowStart(0);
+}
+
+const FLOW_ROUTE_LOST = '経路のメソッドが呼び出し元の候補に見つからないので、経路のとおりには開けませんでした。候補から選んでください。';
+
+async function loadFlow(idx) {
+  const seq = ++flowSeq;
+  const route = takeFlowRoute(idx);
+  const body = $('flow-body');
+  ui.flow = null;
+  body.replaceChildren(el('div', { class: 'impact-loading' }, el('div', { class: 'spinner' }),
+    el('div', { text: '呼び出し元を調べています…' }),
+    el('div', { class: 'note', text: 'はじめて調べるときは、Java のソースをすべて解析するので、時間がかかります。' })));
+  let r;
+  try {
+    r = await api('flow', { idx, gen: ui.generation });
+  } catch (e) {
+    if (seq !== flowSeq) return;
+    body.replaceChildren(el('div', {
+      class: 'code-msg', text: e.status === 409 ? '読み込み直したので、文を選び直してください。' : e.message,
+    }));
+    return;
+  }
+  if (seq !== flowSeq) return;
+  ui.flow = { idx, generation: ui.generation, statement: r.statement, starts: r.starts, start: -1, chain: [], seq: 0 };
+  renderFlow();
+  if (route) startFlowRoute(route);
+  else if (r.starts.length) chooseFlowStart(0);
+}
+
+const FLOW_HELP = '文を呼び出しているメソッドを 1 段目に表示し、そのメソッドの呼び出し元を 2 段目、3 段目と下に並べます。'
+  + '呼び出し元が 1 つだけなら続けて開き、2 つ以上なら、段の下の候補から選んだものを開きます。'
+  + 'いちばん上の行には開いた段を入口から文までの順に並べ、名前を押すとその段に移ります。';
+
+/** 見出しと、文を呼び出している所の候補 */
+function renderFlow() {
+  const f = ui.flow;
+  f.startBox = el('div', { class: 'flow-chips' }, ...f.starts.map((n, i) => flowChip({
+    name: n.method ? n.method.name : 'メソッドの外',
+    where: `${n.path.split('/').pop()}:${n.line}`,
+    entry: n.method && n.method.entry,
+    via: n.via,
+    note: n.note,
+    tip: `${n.path}:${n.line}\n押すと、ここから呼び出し元をさかのぼります。`,
+    onclick: () => chooseFlowStart(i),
+  })));
+  f.chainBox = el('div', { class: 'flow-chain' });
+  f.pathBox = el('div', { class: 'flow-path', hidden: '' });
+  $('flow-body').replaceChildren(
+    f.pathBox,
+    el('div', { class: 'flow-head' },
+      el('div', { class: 'flow-title' }, el('code', { text: f.statement }), ' を呼び出している所',
+        f.starts.length ? el('button', {
+          type: 'button', class: 'icon-btn flow-help', text: '?', 'aria-label': '呼び出しの流れの見方', 'data-tip': FLOW_HELP,
+        }) : null),
+      f.starts.length ? f.startBox : el('p', { class: 'muted', text: 'Java のコードに、この文の呼び出し元が見つかりません。' })),
+    f.chainBox);
+}
+
+/** いちばん上の行。開いた段を、入口から文までの順に並べる */
+function updateFlowPath() {
+  const f = ui.flow;
+  const parts = [];
+  const arrow = () => el('span', { class: 'imp-arrow', text: '→' });
+  const top = f.chain[f.chain.length - 1];
+  // すでに開いたメソッド（くり返し）しか呼び出し元が無ければ、その先は無い
+  if (top && top.method && top.callers.some((c) => !f.chain.some((n) => n.method && n.method.id === c.method.id))) {
+    parts.push(el('span', {
+      class: 'flow-path-more', text: '…',
+      'data-tip': `さらに上に、呼び出し元が ${top.callerCount} 個あります。いちばん下の段の候補を押すと、続きを開きます。`,
+    }), arrow());
+  }
+  for (let k = f.chain.length - 1; k >= 0; k--) {
+    const n = f.chain[k];
+    const m = n.method;
+    if (k < f.chain.length - 1) {
+      parts.push(arrow());
+      const multi = impactMultiBadge(f.chain[k + 1].alternatives || 0);
+      if (multi) parts.push(multi);
+    }
+    if (k === f.chain.length - 1 && m && m.entry) {
+      parts.push(el('span', { class: 'imp-kind', text: m.entry.kindLabel, 'data-tip': m.entry.label }));
+    }
+    parts.push(el('button', {
+      type: 'button', class: 'linkish mono flow-path-step', text: m ? m.name : 'メソッドの外',
+      'data-tip': `${n.path}:${n.line}\n押すと、${k + 1} 段目に移ります。`,
+      onclick: () => scrollToFlowCard(n),
+    }));
+  }
+  if (f.chain.length) {
+    if (f.chain[0].note) parts.push(arrow(), impactNoteBadge(f.chain[0].note));
+    if (f.chain[0].via) parts.push(arrow(), impactViaBadge(f.chain[0].via));
+    parts.push(arrow(), el('span', { class: 'mono flow-path-stmt', text: shortStatementId(f.statement), 'data-tip': f.statement }));
+  }
+  f.pathBox.replaceChildren(...parts);
+  f.pathBox.hidden = !f.chain.length;
+}
+
+/** 段を、いちばん上の行に隠れないところまで動かす */
+function scrollToFlowCard(node) {
+  const body = $('flow-body');
+  body.scrollTo({ top: Math.max(0, node.card.offsetTop - ui.flow.pathBox.offsetHeight - 6), behavior: 'smooth' });
+}
+
+/** route は、続けて開く経路のメソッドの番号（文に近い順） */
+function chooseFlowStart(i, route) {
+  const f = ui.flow;
+  f.start = i;
+  f.seq++;
+  [...f.startBox.children].forEach((b, j) => setChipSelected(b, j === i));
+  f.chain = [];
+  f.chainBox.replaceChildren();
+  const node = f.starts[i];
+  appendFlowNode(node);
+  continueFlow(node, route);
+}
+
+/** route が残っていれば経路の次のメソッドを開き、無ければ呼び出し元が 1 つだけのときに続けて開く */
+function continueFlow(node, route) {
+  if (route && route.length && node.method) {
+    const i = node.callers.findIndex((c) => c.method.id === route[0]);
+    if (i >= 0) {
+      chooseFlowCaller(ui.flow.chain.length - 1, i, true, route.slice(1));
+      return;
+    }
+    // 呼び出し元の候補は 100 個までなので、経路のメソッドが候補に入っていないことがある
+    toast(FLOW_ROUTE_LOST);
+    return;
+  }
+  autoFollow(node);
+}
+
+/** level 段目のメソッドの、i 番目の呼び出し元を開く。下の段は閉じる */
+async function chooseFlowCaller(level, i, auto, route) {
+  const f = ui.flow;
+  const node = f.chain[level];
+  const c = node.callers[i];
+  const seq = ++f.seq;
+  for (const n of f.chain.splice(level + 1)) n.card.remove();
+  updateFlowPath();
+  [...node.card.querySelectorAll('.flow-callers .flow-chip')].forEach((b, j) => setChipSelected(b, j === i));
+  let next;
+  try {
+    next = await api('flow', {
+      gen: ui.generation, method: c.method.id, line: c.line, callee: node.method.name.split('.').pop(),
+    });
+  } catch (e) {
+    if (ui.flow !== f || seq !== f.seq) return;
+    setChipSelected(node.card.querySelectorAll('.flow-callers .flow-chip')[i], false);
+    toast(e.status === 409 ? '読み込み直したので、文を選び直してください。' : e.message, true);
+    return;
+  }
+  if (ui.flow !== f || seq !== f.seq) return;
+  next.alternatives = c.alternatives || 0;
+  appendFlowNode(next);
+  if (!auto) next.card.scrollIntoView({ block: 'nearest' });
+  continueFlow(next, route);
+}
+
+/** 呼び出し元が 1 つだけで、まだ開いていないメソッドなら、続けて開く */
+function autoFollow(node) {
+  const f = ui.flow;
+  const level = f.chain.length - 1;
+  if (level + 1 >= MAX_FLOW_AUTO || !node.method || node.callers.length !== 1) return;
+  if (f.chain.some((n) => n.method && n.method.id === node.callers[0].method.id)) return;
+  chooseFlowCaller(level, 0, true);
+}
+
+function appendFlowNode(node) {
+  const f = ui.flow;
+  const level = f.chain.length;
+  f.chain.push(node);
+  node.card = flowCard(node, level);
+  f.chainBox.append(node.card);
+  updateFlowPath();
+  // メソッドが長くて枠より高いときは、呼び出しの行が見えるところまで枠の中を動かす
+  const box = node.card.querySelector('.flow-code');
+  const target = box && box.querySelector('.line.target');
+  if (target) box.scrollTop = Math.max(0, target.offsetTop - box.clientHeight / 3);
+}
+
+function setChipSelected(b, on) {
+  b.classList.toggle('selected', on);
+  b.setAttribute('aria-pressed', String(on));
+}
+
+/** 呼び出し元の候補の札 */
+function flowChip({ name, where, entry, via, note, alternatives, loop, tip, onclick }) {
+  return el('button', {
+    type: 'button', class: 'flow-chip' + (loop ? ' loop' : ''), 'aria-pressed': 'false', 'data-tip': tip, onclick,
+  },
+  entry ? el('span', { class: 'imp-kind', text: entry.kindLabel }) : null,
+  el('span', { class: 'flow-chip-name mono', text: name }),
+  el('span', { class: 'flow-chip-where mono', text: where }),
+  via ? el('span', { class: 'imp-via mono', text: `${shortStatementId(via)}（resultMap）` }) : null,
+  impactNoteBadge(note),
+  alternatives >= 2 ? el('span', { class: 'imp-multi', text: `実装 ${alternatives} 個` }) : null,
+  loop ? el('span', { class: 'muted', text: '（くり返し）' }) : null);
+}
+
+/** 1 段分。メソッドの見出しとコード、その呼び出し元の候補 */
+function flowCard(node, level) {
+  const m = node.method;
+  const link = level > 0 ? el('div', { class: 'flow-link' },
+    el('span', { text: '↑ この段のメソッドが、上の段のメソッドを呼んでいる' }),
+    impactMultiBadge(node.alternatives || 0)) : null;
+  const head = el('div', { class: 'flow-card-head' },
+    el('span', { class: 'flow-step', text: String(level + 1) }),
+    m ? impactMethodButton(m, node.line) : el('span', { class: 'mono', text: 'メソッドの外' }),
+    m && m.entry ? el('span', { class: 'imp-kind', text: m.entry.kindLabel }) : null,
+    m && m.entry ? el('span', { class: 'imp-label mono', text: m.entry.label }) : null,
+    impactNoteBadge(node.note),
+    node.via ? impactViaBadge(node.via) : null,
+    el('button', {
+      type: 'button', class: 'linkish flow-where mono', text: `${node.path.split('/').pop()}:${node.line}`,
+      'data-tip': `${node.path}:${node.line}\n押すと、「ソース」のタブにこのファイルのこの行を表示します。`,
+      onclick: () => showSource({ path: node.path, line: node.line }),
+    }));
+  return el('section', { class: 'flow-step-box' }, link,
+    el('div', { class: 'flow-card' }, head, flowCode(node), flowCallers(node, level)));
+}
+
+/** メソッドのコード。呼び出しの行に印を付け、その行で呼んでいる名前に色を付ける */
+function flowCode(node) {
+  if (node.error) return el('div', { class: 'code-msg', text: node.error });
+  const text = node.text;
+  const starts = [0];
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+  const at = node.line - node.start;
+  const ranges = [];
+  if (node.callee && at >= 0 && at < starts.length) {
+    const s = starts[at];
+    const e = at + 1 < starts.length ? starts[at + 1] - 1 : text.length;
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${node.callee.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'u');
+    const hit = text.slice(s, e).match(re);
+    if (hit) ranges.push([s + hit.index, s + hit.index + node.callee.length]);
+  }
+  const box = el('div', { class: 'code flow-code' + ($('opt-wrap').checked ? ' wrap' : '') });
+  box.append(buildCodeLines(text, tokenizeJava(text), ranges, node.start));
+  const target = box.querySelectorAll('.line')[at];
+  if (target) target.classList.add('target');
+  if (node.clipped) {
+    box.prepend(el('div', { class: 'flow-clip', text: `メソッドが長いので、呼び出しの行の前後 ${node.text.split('\n').length} 行だけを表示しています。` }));
+  }
+  return box;
+}
+
+/** メソッドの呼び出し元の候補。無ければ、そこで終わる理由 */
+function flowCallers(node, level) {
+  const m = node.method;
+  if (!m) {
+    return el('div', { class: 'flow-end muted', text: 'メソッドの外（フィールドの初期値など）での呼び出しなので、ここから先はたどっていません。' });
+  }
+  if (!node.callers.length) {
+    return el('div', { class: 'flow-end' },
+      el('span', {
+        class: 'muted',
+        text: m.entry ? `呼び出し元はありません。このメソッドは、${withParticle(m.entry.kindLabel, 'の')}入口です。`
+          : '呼び出し元が見つかりません。',
+      }),
+      m.entry ? null : impactPrivateBadge(m));
+  }
+  const opened = new Set(ui.flow.chain.slice(0, level + 1).map((n) => n.method && n.method.id));
+  return el('div', { class: 'flow-callers' },
+    el('span', { class: 'flow-callers-label', text: `呼び出し元（${node.callerCount}）` }),
+    ...node.callers.map((c, i) => flowChip({
+      name: c.method.name,
+      where: `${c.method.file.split(/[\\/]/).pop()}:${c.line}`,
+      entry: c.method.entry,
+      alternatives: c.alternatives,
+      loop: opened.has(c.method.id),
+      tip: `${c.method.file}:${c.line}\n押すと、このメソッドを下の段に開きます。`,
+      onclick: () => chooseFlowCaller(level, i, false),
+    })),
+    node.callerCount > node.callers.length
+      ? el('span', { class: 'muted', text: `ほかに ${node.callerCount - node.callers.length} 個` }) : null);
 }
 
 // ---------------------------------------------------------------- ソースのタブ
@@ -1926,6 +2674,8 @@ async function moveSourceHistory(delta) {
 function renderSource(r, h) {
   ui.src = r;
   $('source-tab').disabled = false;
+  // ソースのタブは、選んだ文とは別のファイルを表示することがあるので、タブにファイル名を出す
+  $('source-tab-name').textContent = r.path.slice(r.path.lastIndexOf('/') + 1);
   switchPane('source');
   const slash = r.path.lastIndexOf('/') + 1;
   $('source-title').replaceChildren(
@@ -1950,7 +2700,8 @@ function renderSource(r, h) {
   if (h.scrollTop !== null) code.scrollTop = h.scrollTop;
   else if (target) target.scrollIntoView({ block: 'center' });
   else code.scrollTop = 0;
-  code.focus({ preventScroll: true });
+  // ファイルの一覧をキーボードでたどっているときは、フォーカスを一覧に残す
+  if (!$('file-tree').contains(document.activeElement)) code.focus({ preventScroll: true });
 }
 
 /** offset の文字がある行の番号（1 から） */
@@ -2171,7 +2922,7 @@ function declScope(r, offset) {
 
 /** 文を一覧で選び、SQL のタブに表示する */
 function openStatement(idx) {
-  select(idx);
+  select(idx, true);
 }
 
 /** 同じファイルの line 行に移る（履歴に積む）。word は、その行に出てくる語 */
@@ -2215,6 +2966,12 @@ function wordAtPoint(x, y, container = $('source-code')) {
   while (e < text.length && IDENT_CHAR.test(text[e])) e++;
   const name = text.slice(s, e);
   if (!name || /^\p{N}/u.test(name)) return null;
+  // 行の右の空いた所を押したときも、行の最後の文字の位置が返るので、語の上を押したときだけ語とする
+  const range = document.createRange();
+  range.setStart(node, s);
+  range.setEnd(node, e);
+  const onWord = [...range.getClientRects()].some((rc) => x >= rc.left - 1 && x <= rc.right + 1 && y >= rc.top - 1 && y <= rc.bottom + 1);
+  if (!onWord) return null;
   return { name, line: Number(lineEl.querySelector('.ln').textContent) };
 }
 
@@ -2282,7 +3039,7 @@ function sourceKeydown(e) {
 
 // ---------------------------------------------------------------- 大きく表示する
 
-/** 右の欄（SQL とソースのタブ）を、手前のダイアログに移して大きく表示する。閉じると元の場所に戻す */
+/** 右の欄（SQL、呼び出しの流れ、ソースのタブ）を、手前のダイアログに移して大きく表示する。閉じると元の場所に戻す */
 function openViewer() {
   const d = $('viewer-dialog');
   if (d.open) return;
@@ -2292,7 +3049,7 @@ function openViewer() {
   d.showModal();
   $('viewer-toggle').textContent = '閉じる';
   $('viewer-toggle').dataset.tip = '大きな表示を閉じて、詳細の欄を元の場所に戻します（Esc）。';
-  const focus = ui.pane === 'source' ? $('source-code') : $('code');
+  const focus = ui.pane === 'source' ? $('source-code') : ui.pane === 'flow' ? $('flow-body') : $('code');
   focus.focus({ preventScroll: true });
 }
 
@@ -2321,7 +3078,7 @@ function initViewer() {
     closeMenu();
     $('splitter').after($('detail-pane'));
     $('viewer-toggle').textContent = '大きく表示';
-    $('viewer-toggle').dataset.tip = '詳細の欄（SQL とソースのタブ）を、画面の手前に大きく表示します。閉じるときは「閉じる」か Esc を押します。';
+    $('viewer-toggle').dataset.tip = '詳細の欄（右の欄のタブ）を、画面の手前に大きく表示します。閉じるときは「閉じる」か Esc を押します。';
   });
 }
 
@@ -2361,6 +3118,8 @@ function actMenu(a) {
     case 'file': menu = fileMenu(a); break;
     case 'folder': menu = folderMenu(a); break;
     case 'word': menu = wordMenu(a); break;
+    case 'var': menu = varMenu(a); break;
+    case 'site': menu = siteMenu(a); break;
     default: return null;
   }
   for (const it of menu.items) {
@@ -2435,9 +3194,9 @@ function callerMenu(a) {
   return {
     title: `呼び出し元 ${a.method}`,
     items: [
-      { id: 'show', label: 'ソースのタブで、この行を表示する', run: () => showSource({ idx: a.idx, caller: a.caller }) },
-      { label: 'この行を大きく表示する', run: () => showSource({ idx: a.idx, caller: a.caller }).then(openViewer) },
-      { label: 'エディタで、この行を開く', run: () => openInEditor({ idx: a.idx, caller: a.caller }) },
+      { id: 'show', label: 'ソースのタブで、この行を表示する', run: () => showSource(a.target) },
+      { label: 'この行を大きく表示する', run: () => showSource(a.target).then(openViewer) },
+      { label: 'エディタで、この行を開く', run: () => openInEditor(a.target) },
       SEP,
       { label: 'メソッド名をコピー', run: () => copyText(a.method, 'メソッド名') },
       { label: 'パスと行をコピー', run: () => copyText(`${a.path}:${a.line}`, 'パスと行') },
@@ -2457,6 +3216,31 @@ function methodMenu(a) {
       { label: 'パスと行をコピー', run: () => copyText(`${a.path}:${a.line}`, 'パスと行') },
     ],
   };
+}
+
+function varMenu(a) {
+  const name = '${' + a.name + '}';
+  return {
+    title: `変数 ${name}`,
+    items: [
+      { id: 'show', label: '詳細の欄で、呼び出し元ごとの値を表示する', run: () => revealVariable(a.idx, a.name) },
+      SEP,
+      a.values.length ? { label: '値をコピー', run: () => copyText(a.values.join('\n'), '値') } : null,
+      { label: '名前をコピー', run: () => copyText(name, '名前') },
+    ].filter(Boolean),
+  };
+}
+
+function siteMenu(a) {
+  const s = a.site;
+  const items = locMenu(a).items;
+  const extra = [];
+  if (s.kind === 'CONSTANT') {
+    extra.push({ label: '値をコピー', run: () => copyText(s.values.join('\n'), '値') });
+    if (s.originPath) extra.push({ label: '値を書いた所を表示する', run: () => showSource({ path: s.originPath, line: s.originLine }) });
+  }
+  if (s.expr) extra.push({ label: '渡している式をコピー', run: () => copyText(s.expr, '式') });
+  return { title: `${s.method} が渡す値`, items: [...items, ...extra] };
 }
 
 function locMenu(a) {
@@ -2574,7 +3358,7 @@ function selectionMenu(text) {
 
 function showStatement(idx, view) {
   ui.view = view;
-  select(idx);
+  select(idx, true);
 }
 
 function showColumnsOfTable(name) {
@@ -3101,30 +3885,122 @@ const JAVA_KEYWORDS = new Set((
   'abstract assert boolean break byte case catch char class const continue default do double else enum extends ' +
   'final finally float for goto if implements import instanceof int interface long native new package private ' +
   'protected public return short static strictfp super switch synchronized this throw throws transient try void ' +
-  'volatile while var record yield sealed permits non-sealed true false null').split(' '));
+  'volatile while var record yield sealed permits non-sealed').split(' '));
+const JAVA_LITERALS = new Set(['true', 'false', 'null']);
+// 型の名前のように、メソッドを宣言するときに名前の前に来る語
+const JAVA_PRIMITIVES = new Set('boolean byte char double float int long short void var'.split(' '));
 
-const JAVA_RE = /(\/\*[\s\S]*?(?:\*\/|$))|(\/\/[^\n]*)|("""[\s\S]*?(?:"""|$))|("(?:[^"\\\n]|\\.)*"?)|('(?:[^'\\\n]|\\.)*'?)|(@[\p{L}_][\p{L}\p{N}_.]*)|(\d[\d_]*(?:\.\d+)?[lLfFdD]?)(?![\p{L}\p{N}_])|([\p{L}_$][\p{L}\p{N}_$]*)|(\s+)|([\s\S])/uy;
+const JAVA_RE = /(\/\*[\s\S]*?(?:\*\/|$))|(\/\/[^\n]*)|("""[\s\S]*?(?:"""|$))|("(?:[^"\\\n]|\\.)*"?)|('(?:[^'\\\n]|\\.)*'?)|(@[\p{L}_][\p{L}\p{N}_.]*)|(0[xX][\da-fA-F_]+[lL]?|0[bB][01_]+[lL]?|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?[lLfFdD]?)(?![\p{L}\p{N}_])|([\p{L}_$][\p{L}\p{N}_$]*)|(\s+)|([\s\S])/uy;
+const JAVA_CALL_RE = /\s*\(/y;
+// SQL を書いた文字列か。大文字で書いた SQL の語があるものだけにして、ふつうの文の select などに色を付けない
+const JAVA_SQL_STRING_RE = /\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|JOIN|VALUES|SET|ORDER BY|GROUP BY|AND|OR)\b|<script>|#\{/;
 
-/** Java のソースを字句に分ける。文字列の中の SQL には色を付けない（文字列の色にする） */
+/**
+ * Java のソースを字句に分ける。キーワード、型、メソッドの宣言と呼び出し、定数、アノテーション、
+ * Javadoc のタグ、文字列のエスケープに色を付ける。SQL を書いた文字列は、SQL の語と #{...}・${...} にも色を付ける。
+ * 丸かっこと波かっこは、ソースのタブで範囲を調べるので、色の無い字句（c が空）のままにする
+ */
 function tokenizeJava(text) {
   const tokens = [];
+  const push = (s, e, c) => {
+    const last = tokens[tokens.length - 1];
+    if (last && last.c === c && last.e === s && c === '') last.e = e;
+    else tokens.push({ s, e, c });
+  };
+  // 直前の空白とコメントでない字句（メソッドの宣言か呼び出しかを決めるのに使う）
+  let prev = null;
   JAVA_RE.lastIndex = 0;
   while (JAVA_RE.lastIndex < text.length) {
     const s = JAVA_RE.lastIndex;
     const m = JAVA_RE.exec(text);
     if (!m) break;
     const e = JAVA_RE.lastIndex;
+    if (m[1]) {
+      if (m[1].startsWith('/**')) javadocTokens(text, s, e, push);
+      else push(s, e, 'c');
+      continue;
+    }
+    if (m[2]) { push(s, e, 'c'); continue; }
+    if (m[9]) { push(s, e, ''); continue; }
     let c = '';
-    if (m[1] || m[2]) c = 'c';
-    else if (m[3] || m[4] || m[5]) c = 's';
-    else if (m[6]) c = 'an';
+    if (m[3] || m[4]) {
+      javaStringTokens(text, s, e, push);
+      prev = { c: 's', text: '' };
+      continue;
+    }
+    if (m[5]) {
+      escapeTokens(text, s, e, push);
+      prev = { c: 's', text: '' };
+      continue;
+    }
+    if (m[6]) c = 'an';
     else if (m[7]) c = 'n';
-    else if (m[8]) c = JAVA_KEYWORDS.has(m[8]) ? 'k' : (/^[A-Z][A-Z0-9_]+$/.test(m[8]) && m[8].length > 1 ? 'cn' : '');
-    const last = tokens[tokens.length - 1];
-    if (last && last.c === c && last.e === s && c === '') last.e = e;
-    else tokens.push({ s, e, c });
+    else if (m[8]) c = javaWordClass(m[8], text, e, prev);
+    push(s, e, c);
+    prev = { c, text: m[0], before: text[s - 1] || '' };
   }
   return tokens;
+}
+
+/** 名前の色。続きに「(」があればメソッド、前に型の名前があれば宣言とする */
+function javaWordClass(word, text, end, prev) {
+  if (JAVA_LITERALS.has(word)) return 'jl';
+  if (JAVA_KEYWORDS.has(word)) return 'k';
+  if (/^[A-Z][A-Z0-9_]+$/.test(word)) return 'cn';
+  JAVA_CALL_RE.lastIndex = end;
+  const call = JAVA_CALL_RE.test(text);
+  if (/^[A-Z]/.test(word)) return 'jt';
+  if (!call) return '';
+  // String findById( や List<User> findAll( のように、前が型の名前ならメソッドの宣言
+  const declared = prev && (prev.c === 'jt' || (prev.c === '' && /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(prev.text))
+    || (prev.c === 'k' && JAVA_PRIMITIVES.has(prev.text)) || prev.text === ']'
+    // List<User> の >。比べる > と、ラムダの -> は除く（前に空白か - がある）
+    || (prev.text === '>' && /[\p{L}\p{N}_$>?\]]/u.test(prev.before)));
+  return declared ? 'jd' : 'jf';
+}
+
+/** Javadoc のコメント。@param や {@link ...} のタグに色を付ける */
+function javadocTokens(text, s, e, push) {
+  const re = /\{@[a-zA-Z]+[^}]*\}|(^|[\s*])@[a-zA-Z]+/gm;
+  const body = text.slice(s, e);
+  let pos = 0;
+  for (const m of body.matchAll(re)) {
+    const lead = m[1] ? m[1].length : 0;
+    const ts = m.index + lead;
+    if (ts > pos) push(s + pos, s + ts, 'c');
+    push(s + ts, s + m.index + m[0].length, 'jc');
+    pos = m.index + m[0].length;
+  }
+  if (pos < body.length) push(s + pos, e, 'c');
+}
+
+/** 文字列。SQL を書いた文字列なら SQL の語に色を付け、そうでなければエスケープに色を付ける */
+function javaStringTokens(text, s, e, push) {
+  if (!JAVA_SQL_STRING_RE.test(text.slice(s, e))) {
+    escapeTokens(text, s, e, push);
+    return;
+  }
+  for (const t of tokenizeSql(text, s, e)) {
+    // SQL の語、#{...}、${...} のほかは、文字列の色にする（コメントや SQL の文字列も含む）
+    const c = t.c === 'k' ? 'jk' : t.c === 'p' || t.c === 'v' ? t.c : 's';
+    if (c === 's') escapeTokens(text, t.s, t.e, push);
+    else push(t.s, t.e, c);
+  }
+}
+
+/** 文字列の中の \n や \" のようなエスケープに色を付ける */
+function escapeTokens(text, s, e, push) {
+  const re = /\\(?:u+[0-9a-fA-F]{4}|[0-7]{1,3}|[\s\S])/g;
+  re.lastIndex = s;
+  let pos = s;
+  let m;
+  while ((m = re.exec(text)) && m.index < e) {
+    if (m.index > pos) push(pos, m.index, 's');
+    const end = Math.min(m.index + m[0].length, e);
+    push(m.index, end, 'je');
+    pos = end;
+  }
+  if (pos < e) push(pos, e, 's');
 }
 
 function tokenizeTag(text, lt, tokens) {
@@ -3156,30 +4032,46 @@ function tokenizeTag(text, lt, tokens) {
 
 // ---------------------------------------------------------------- 操作
 
+const CALLERS_FROM_GRAPH = '呼び出し元の検索では見つからず、影響範囲と同じ呼び出しの木で見つけた呼び出しです'
+  + '（2 つは型の決め方が少し違います）。';
+const CALLERS_PENDING = '呼び出しの木を作っています。作り終えたら、呼び出しの木で見つけた呼び出し元を足します。';
+
 /** 文を呼び出している Java のコードの一覧。押すと、そのファイルを開く（エディタを設定していれば、その行を開く） */
 function renderCallers(d) {
   if (!d.callers.length) {
     return el('div', {
       class: 'muted callers-none',
-      text: '呼び出し元: Java のコードには見つかりません',
+      text: d.callersPending ? `呼び出し元: まだ見つかりません。${CALLERS_PENDING}` : '呼び出し元: Java のコードには見つかりません',
       title: 'mapper の型の変数からの呼び出しと、SqlSession に文の id を文字列で渡す呼び出しを探しています。'
-        + 'リフレクションや、id を組み立てて渡す呼び出しは見つけられません',
+        + 'リフレクションや、メソッドの戻り値から id を組み立てて渡す呼び出しは見つけられません',
     });
   }
   return el('details', { class: 'cols callers', open: '' },
     el('summary', { text: `呼び出し元（${d.callers.length}）` }),
     el('ul', { class: 'caller-list' }, ...d.callers.map((c, i) => {
-      const go = () => showSource({ idx: ui.selectedIdx, caller: i });
+      // 呼び出しの木で見つけた呼び出しは、メソッドの番号と行で場所を示す
+      const fromGraph = c.methodId !== undefined;
+      const target = fromGraph ? { method: c.methodId, line: c.line } : { idx: ui.selectedIdx, caller: i };
+      const go = () => showSource(target);
       return el('li', {
-        role: 'button', tabindex: '0', title: `${c.relativePath}:${c.line}\nクリックすると、このファイルのこの行を表示します`,
-        act: { kind: 'caller', idx: ui.selectedIdx, caller: i, path: normPath(c.relativePath), line: c.line, method: c.method, click: 'show' },
+        role: 'button', tabindex: '0',
+        title: `${c.relativePath}:${c.line}\nクリックすると、このファイルのこの行を表示します`
+          + (fromGraph ? `\n${CALLERS_FROM_GRAPH}` : ''),
+        act: { kind: 'caller', target, path: normPath(c.relativePath), line: c.line, method: c.method, click: 'show' },
         onclick: go,
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } },
       }, el('span', { class: 'where mono', text: `${c.relativePath.split(/[\\/]/).pop()}:${c.line}` }),
       el('span', { class: 'method', text: c.method }),
+      impactNoteBadge(c.note),
       c.via ? impactViaBadge(c.via) : null,
       el('code', { class: 'call', text: c.code }));
-    })));
+    })),
+    d.callersPending ? el('div', { class: 'muted callers-pending', text: CALLERS_PENDING }) : null,
+    el('button', {
+      type: 'button', class: 'linkish callers-flow',
+      text: '「呼び出しの流れ」のタブで、呼び出し元のコードをさかのぼって読む',
+      onclick: () => switchPane('flow'),
+    }));
 }
 
 async function openFile() {
@@ -3206,14 +4098,14 @@ const LIST_GUIDE = {
   statements: '検索に一致した文です。クリックすると、詳細の欄にその SQL を表示します。ダブルクリックか Enter でファイルを開きます。行やテーブルの札を右クリックすると、絞り込みなどのメニューを出します。',
   tables: 'テーブルごとに、読み書きする文の数です。数を押すとその操作をする文に、テーブル名を押すとそのテーブルを使う文に絞り込みます。右クリックで、そのテーブルの列の使われ方の表に移れます。',
   columns: '列ごとに、どの句でその列を使う文が何件あるかです。数を押すとその句でその列を使う文に、列名を押すとその列を使う文に絞り込みます。テーブルの入力欄に名前を入れると、そのテーブルの列だけを並べます。',
-  impact: '検索に一致した文を呼び出すメソッドを、API や定期実行などの入口までさかのぼります。メソッドを押すと「ソース」のタブにそのメソッドを、文を押すと「SQL」のタブにその文を表示します。',
+  impact: '検索に一致した文を呼び出すメソッドを、API や定期実行などの入口までさかのぼります。メソッドを押すと「ソース」のタブにそのメソッドを、文を押すと「SQL」のタブにその文を表示します。経路の「コードを読む」を押すと、「呼び出しの流れ」のタブに経路のメソッドのコードを並べます。',
 };
 
 const EXPORT_TITLE = {
   statements: '検索に一致した文を CSV ファイルに出力します',
   tables: '表示しているテーブル（CRUD）の表を、絞り込みと並び順のまま CSV ファイルに出力します',
   columns: '表示している列の使われ方の表を、絞り込みと並び順のまま CSV ファイルに出力します',
-  impact: '検索に一致した文の影響範囲を、入口から文までの呼び出しの経路ごとに 1 行で CSV ファイルに出力します',
+  impact: '検索に一致した文の影響範囲を CSV ファイルに出力します。入口から文までの経路ごとの行のあとに、「文から呼び出し元へ」の木の節ごとの行を出力します',
 };
 
 /** 表示している一覧（文、テーブルの CRUD 表、列の使われ方の表）に合わせて、CSV に出力する条件を作る */
@@ -3278,6 +4170,7 @@ async function showWarnings() {
 
 function showSettings() {
   $('editor-command').value = (ui.appState && ui.appState.editorCommand) || '';
+  $('trace-variables').checked = !ui.appState || ui.appState.traceVariables !== false;
   $('settings-dialog').showModal();
   $('editor-command').focus();
 }
@@ -3285,7 +4178,15 @@ function showSettings() {
 async function saveSettings(ev) {
   ev.preventDefault();
   try {
-    ui.appState = await api('settings', { editorCommand: $('editor-command').value }, 'POST');
+    const before = !ui.appState || ui.appState.traceVariables !== false;
+    ui.appState = await api('settings', {
+      editorCommand: $('editor-command').value, traceVariables: $('trace-variables').checked,
+    }, 'POST');
+    if (before !== ui.appState.traceVariables && ui.generation) {
+      toast('設定を保存しました。${...} の値をたどるかどうかは、次に読み込んだときから変わります');
+      $('settings-dialog').close();
+      return;
+    }
     $('settings-dialog').close();
     toast('設定を保存しました');
   } catch (e) {
@@ -3492,7 +4393,8 @@ function bindEvents() {
   $('source-forward').addEventListener('click', () => moveSourceHistory(1));
   $('source-code').addEventListener('click', sourceClick);
   $('word-close').addEventListener('click', clearWord);
-  for (const b of $('pane-tabs').querySelectorAll('button')) {
+  // 「大きく表示」のボタンもタブの並びにあるので、data-pane のあるボタンだけをタブにする
+  for (const b of $('pane-tabs').querySelectorAll('button[data-pane]')) {
     b.addEventListener('click', () => switchPane(b.dataset.pane));
   }
   document.addEventListener('keydown', sourceKeydown);

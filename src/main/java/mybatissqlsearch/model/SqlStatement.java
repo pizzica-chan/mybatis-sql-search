@@ -23,6 +23,7 @@ import java.util.List;
  * @param analysis     SQL の構文解析の結果
  * @param callers      文を呼び出している Java のコード（型の名前から推定したもの）
  * @param runBy        resultMap のネストした select でこの文を実行する文の完全な id（それを実行する文も含む）
+ * @param variables    SQL に残った ${...} と、呼び出し元が渡している値
  */
 public record SqlStatement(
         Path file,
@@ -41,7 +42,8 @@ public record SqlStatement(
         List<String> notes,
         SqlAnalysis analysis,
         List<Caller> callers,
-        List<String> runBy) {
+        List<String> runBy,
+        List<SqlVariable> variables) {
 
     /** 文を書いた場所の種類。 */
     public enum Source {

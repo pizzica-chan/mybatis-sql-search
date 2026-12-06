@@ -163,16 +163,87 @@ class WebServerTest {
         assertEquals(409, get("/api/impact?gen=999&q=x", token).statusCode());
 
         String csv = get("/api/export?kind=impact&q=" + enc("table:accounts"), token).body();
-        assertTrue(csv.startsWith("﻿\"入口の種類\",\"入口\""), csv);
+        assertTrue(csv.startsWith("﻿\"区分\",\"文の種類\""), csv);
         // 呼び出しの木を作ったあとでも、ほかの世代のメソッドは開かない
         assertEquals(409, post("/api/open", "method=0&gen=999", token).statusCode());
         assertEquals(404, post("/api/open", "method=999999&gen=" + gen, token).statusCode());
+    }
+
+    @Test
+    void flowReturnsTheCodeAndCallersOfEachMethod() throws Exception {
+        String gen = generation();
+        String search = get("/api/search?q=" + enc("table:accounts"), token).body();
+        Matcher idx = Pattern.compile("\"idx\":(\\d+)").matcher(search);
+        assertTrue(idx.find(), search);
+        // このフォルダの Java には mapper を呼ぶコードが無いので、文を呼び出している所は無い
+        String flow = get("/api/flow?gen=" + gen + "&idx=" + idx.group(1), token).body();
+        assertTrue(flow.contains("\"starts\":[]"), flow);
+        // メソッドの段は、そのメソッドのコードと呼び出し元を返す
+        HttpResponse<String> node = get("/api/flow?gen=" + gen + "&method=0&line=1&callee=x", token);
+        assertEquals(200, node.statusCode(), node.body());
+        assertTrue(node.body().contains("\"callee\":\"x\""), node.body());
+        assertTrue(node.body().contains("\"text\":"), node.body());
+        assertTrue(node.body().contains("\"callers\":["), node.body());
+        assertEquals(404, get("/api/flow?gen=" + gen + "&method=999999", token).statusCode());
+        assertEquals(409, get("/api/flow?gen=999&idx=0", token).statusCode());
+    }
+
+    @Test
+    void callersFromTheCallGraphComeAfterTheGraphIsBuilt() throws Exception {
+        String gen = generation();
+        // 呼び出しの木を作り終えるまでは pending。このフォルダの Java には mapper を呼ぶコードが無いので、足す呼び出しは無い
+        String callers = "";
+        for (int i = 0; i < 200; i++) {
+            callers = get("/api/callers?gen=" + gen + "&idx=0", token).body();
+            if (callers.contains("\"pending\":false")) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertTrue(callers.contains("\"pending\":false") && callers.contains("\"callers\":[]"), callers);
+        // 木ができたあとの文の詳細は、待たずに足した呼び出し元を返す
+        String stmt = get("/api/statement?gen=" + gen + "&idx=0", token).body();
+        assertTrue(!stmt.contains("callersPending"), stmt);
+        assertEquals(409, get("/api/callers?gen=999&idx=0", token).statusCode());
+        assertEquals(404, get("/api/callers?gen=" + gen + "&idx=999999", token).statusCode());
     }
 
     private static String generation() throws Exception {
         Matcher gen = Pattern.compile("\"generation\":(\\d+)").matcher(get("/api/state", token).body());
         assertTrue(gen.find());
         return gen.group(1);
+    }
+
+    @Test
+    void variablesAndTheirValues() throws Exception {
+        String gen = generation();
+        String search = get("/api/search?q=" + enc("ORDER BY ${column}"), token).body();
+        assertTrue(search.contains("\"vars\":[{\"name\":\"column\",\"values\":[],\"open\":true}"), search);
+        Matcher idx = Pattern.compile("\"idx\":(\\d+)").matcher(search);
+        assertTrue(idx.find(), search);
+        String stmt = get("/api/statement?gen=" + gen + "&idx=" + idx.group(1), token).body();
+        assertTrue(stmt.contains("\"variables\":[{\"name\":\"column\",\"param\":\"\""), stmt);
+
+        // 呼び出しの木を作り終えるまでは pending、作り終えたら値を返す
+        String values = "";
+        for (int i = 0; i < 200; i++) {
+            values = get("/api/varvalues?gen=" + gen + "&idxs=" + idx.group(1), token).body();
+            if (values.contains("\"pending\":false")) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertTrue(values.contains("\"" + idx.group(1) + "\":[{\"name\":\"column\""), values);
+        assertTrue(values.contains("\"deep\":true"), values);
+        assertEquals(409, get("/api/varvalues?gen=999&idxs=0", token).statusCode());
+        assertEquals(400, get("/api/trace?gen=" + gen + "&path=x&line=1&param=" + enc("a b"), token).statusCode());
+
+        // 設定でたどらないようにすると、呼び出しの木を使わない
+        String off = post("/api/settings", "traceVariables=false", token).body();
+        assertTrue(off.contains("\"traceVariables\":false"), off);
+        String none = get("/api/varvalues?gen=" + gen + "&idxs=" + idx.group(1), token).body();
+        assertTrue(none.contains("\"off\":true"), none);
+        assertTrue(post("/api/settings", "traceVariables=true", token).body().contains("\"traceVariables\":true"));
     }
 
     @Test

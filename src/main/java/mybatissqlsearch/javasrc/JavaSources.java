@@ -95,10 +95,59 @@ public final class JavaSources {
         }
     }
 
+    /**
+     * ソースを解析する。Java 22 の名前の無い変数（catch (Exception _)、case Point(int x, _)）は、使っている JavaParser が
+     * 読めないので、読めなかったときだけ、文字列とコメントの外の _ を同じ長さの名前 $ に置き換えて読み直す（行と列は変わらない）
+     */
+    private ParseResult<CompilationUnit> parseText(String text) {
+        ParseResult<CompilationUnit> r = parser.parse(text);
+        if (r.isSuccessful() || r.getProblems().stream().noneMatch(p -> p.getMessage().contains("'_' is a reserved keyword"))) {
+            return r;
+        }
+        ParseResult<CompilationUnit> retry = parser.parse(replaceUnderscores(text));
+        return retry.isSuccessful() ? retry : r;
+    }
+
+    /** 文字列、文字、テキストブロック、コメントの外にある、1 文字だけの名前 _ を $ にする */
+    static String replaceUnderscores(String text) {
+        StringBuilder sb = new StringBuilder(text);
+        int i = 0;
+        int n = text.length();
+        while (i < n) {
+            char c = text.charAt(i);
+            if (text.startsWith("//", i)) {
+                int end = text.indexOf('\n', i);
+                i = end < 0 ? n : end;
+            } else if (text.startsWith("/*", i)) {
+                int end = text.indexOf("*/", i + 2);
+                i = end < 0 ? n : end + 2;
+            } else if (text.startsWith("\"\"\"", i)) {
+                int end = text.indexOf("\"\"\"", i + 3);
+                while (end > 0 && text.charAt(end - 1) == '\\') {
+                    end = text.indexOf("\"\"\"", end + 1);
+                }
+                i = end < 0 ? n : end + 3;
+            } else if (c == '"' || c == '\'') {
+                int j = i + 1;
+                while (j < n && text.charAt(j) != c && text.charAt(j) != '\n') {
+                    j += text.charAt(j) == '\\' ? 2 : 1;
+                }
+                i = j + 1;
+            } else {
+                if (c == '_' && (i == 0 || !Character.isJavaIdentifierPart(text.charAt(i - 1)))
+                        && (i + 1 >= n || !Character.isJavaIdentifierPart(text.charAt(i + 1)))) {
+                    sb.setCharAt(i, '$');
+                }
+                i++;
+            }
+        }
+        return sb.toString();
+    }
+
     /** ファイルを解析する。解析できなければ警告を出して空を返す。 */
     public Optional<CompilationUnit> parse(Path file) {
         return parsed.computeIfAbsent(file, f -> {
-            ParseResult<CompilationUnit> r = parser.parse(text(f));
+            ParseResult<CompilationUnit> r = parseText(text(f));
             if (r.isSuccessful() && r.getResult().isPresent()) {
                 fileOf.put(r.getResult().get(), f);
                 return r.getResult();
@@ -120,7 +169,7 @@ public final class JavaSources {
         if (cached != null) {
             return cached;
         }
-        ParseResult<CompilationUnit> r = parser.parse(textOnce(file));
+        ParseResult<CompilationUnit> r = parseText(textOnce(file));
         if (r.isSuccessful() && r.getResult().isPresent()) {
             return r.getResult();
         }

@@ -125,7 +125,8 @@ final class Cli {
             return 2;
         }
 
-        LoadResult result = MapperScanner.load(root, null);
+        // ${...} の値もたどる。FROM ${table} の文を、呼び出し元が渡す値（table:sales）でも探せるようにするため
+        LoadResult result = MapperScanner.load(root, null, true);
         for (String w : result.warnings()) {
             System.err.println("警告: " + w);
         }
@@ -146,7 +147,8 @@ final class Cli {
                 for (Caller c : s.callers()) {
                     // resultMap のネストした select で実行する文には、コードが呼ぶ文を添える（画面の印と同じ）
                     System.out.println("   呼び出し元: " + c.relativePath() + ":" + c.line() + "  " + c.method()
-                            + (c.via().isEmpty() ? "" : "  → " + c.via() + "（resultMap）"));
+                            + (c.via().isEmpty() ? "" : "  → " + c.via() + "（resultMap）")
+                            + (c.note().isEmpty() ? "" : "  ※" + c.note() + "（同じ id の文をすべて候補にした）"));
                 }
                 for (String note : s.notes()) {
                     System.out.println("   注意: " + note);

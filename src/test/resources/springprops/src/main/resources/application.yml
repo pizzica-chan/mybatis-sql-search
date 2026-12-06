@@ -1,0 +1,15 @@
+# comment
+spring:
+  datasource:
+    url: jdbc:h2:mem:x   # trailing
+  profiles:
+    - dev
+    - prod
+mybatis:
+  mapper-locations: classpath:m/*.xml
+  configurationProperties:
+    t: yml_t
+    "[a.b]": 'dotted_tbl'
+    q: "quoted # not comment"
+---
+mybatis.configuration-properties.late: late_tbl

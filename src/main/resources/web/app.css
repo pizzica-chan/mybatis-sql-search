@@ -34,6 +34,8 @@
   --c-tag: #0f766e;
   --c-attr: #7c3aed;
   --c-val: #b42318;
+  --c-type: #0f766e;
+  --c-func: #795e26;
 
   --font: "Segoe UI", "Yu Gothic UI", "Meiryo UI", system-ui, sans-serif;
   --mono: "Cascadia Mono", Consolas, "BIZ UDGothic", "MS Gothic", ui-monospace, monospace;
@@ -73,6 +75,8 @@
     --c-tag: #5eead4;
     --c-attr: #c4b5fd;
     --c-val: #f59e8b;
+    --c-type: #4ec9b0;
+    --c-func: #dcdcaa;
     color-scheme: dark;
   }
 }
@@ -118,7 +122,7 @@ input[type="search"], input:not([type]), select {
   padding: 5px 10px;
   min-width: 0;
 }
-input:focus, select:focus, button:focus-visible, .result-list:focus-visible, .code:focus-visible {
+input:focus, select:focus, button:focus-visible, .result-list:focus-visible, .code:focus-visible, .flow-body:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
@@ -265,8 +269,11 @@ body.layout-v .detail { min-width: 0; min-height: 160px; }
 .ft-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ft-count { flex: none; min-width: 1.6em; text-align: right; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .ft-row.none .ft-count { opacity: .6; }
-.ft-filter { display: none; flex: none; font-size: 11px; padding: 0 6px; line-height: 16px; }
-.ft-row:hover .ft-filter, .ft-row:focus-within .ft-filter { display: inline-block; }
+.ft-filter { display: none; flex: none; width: 20px; height: 16px; padding: 0; align-items: center; justify-content: center; }
+.ft-filter svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+/* マウスを乗せた行では文の数の代わりに絞り込むボタンを出す。名前の幅は変わらない */
+.ft-row:hover .ft-filter, .ft-row:focus-within .ft-filter { display: inline-flex; }
+.ft-row:hover .ft-filter + .ft-count, .ft-row:focus-within .ft-filter + .ft-count { display: none; }
 .ft-empty { padding: 12px; color: var(--muted); white-space: normal; }
 .detail { flex: 1; min-width: 320px; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
 .splitter { width: 5px; cursor: col-resize; background: var(--border); flex: none; }
@@ -329,7 +336,8 @@ body.layout-v .detail { min-width: 0; min-height: 160px; }
 @media (prefers-color-scheme: dark) { .op { color: #111; } }
 
 /* 一覧の表示の切り替え */
-.view-tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 8px; overflow-x: auto; flex: none; }
+/* 欄が狭くてタブが入りきらないときは、2 段に折り返す */
+.view-tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding: 0 8px; flex: none; }
 .view-tabs button {
   border: 0; border-radius: 0; background: transparent; padding: 8px 12px 6px;
   border-bottom: 3px solid transparent; color: var(--muted); font-size: 14px;
@@ -394,8 +402,11 @@ body.hide-guides .guide { display: none; }
 .imp-top > summary, .imp-node > summary, .imp-leafnode {
   display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; padding: 2px 4px; border-radius: 4px;
 }
-.imp-top > summary, .imp-node > summary { cursor: pointer; list-style: none; }
-.imp-top > summary::before, .imp-node > summary::before { content: "▸"; color: var(--muted); font-size: 11px; width: 10px; flex: none; }
+/* 行が折り返したときに、2 行目を 1 行目の文字の位置にそろえるので、▸ は左の余白に置く */
+.imp-top > summary, .imp-node > summary { position: relative; padding-left: 20px; cursor: pointer; list-style: none; }
+.imp-top > summary::before, .imp-node > summary::before {
+  content: "▸"; position: absolute; left: 4px; color: var(--muted); font-size: 11px;
+}
 .imp-top[open] > summary::before, .imp-node[open] > summary::before { content: "▾"; }
 .imp-leafnode { padding-left: 20px; }
 .imp-top > summary:hover, .imp-node > summary:hover { background: var(--panel-2); }
@@ -412,7 +423,9 @@ body.hide-guides .guide { display: none; }
 .imp-routes, .imp-children, .imp-orphans { list-style: none; margin: 0; padding: 0 0 4px 18px; }
 .imp-routes li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; padding: 2px 0; border-bottom: 1px dashed var(--border); }
 .imp-routes li:last-child { border-bottom: 0; }
+.imp-flow { margin-left: auto; font-size: 12px; }
 .imp-arrow { color: var(--muted); font-size: 11px; }
+.imp-private { color: var(--danger); font-size: 11px; border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: 4px; padding: 0 4px; flex: none; font-family: var(--mono); }
 .imp-multi { color: var(--warn); font-size: 11px; border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: 4px; padding: 0 4px; flex: none; }
 .imp-via { color: var(--muted); font-size: 11px; border: 1px dashed var(--border); border-radius: 4px; padding: 0 4px; flex: none; }
 .imp-leaf { color: var(--muted); padding-left: 20px; }
@@ -447,7 +460,7 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 
 /* 詳細 */
 .detail-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
-.detail-head { padding: 10px 14px 8px; border-bottom: 1px solid var(--border); }
+.detail-head { padding: 10px 14px 8px; border-bottom: 1px solid var(--border); flex: none; max-height: 50%; overflow: auto; }
 .detail-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .d-id { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--muted); font-size: 12px; margin-top: 4px; }
@@ -479,6 +492,37 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .caller-list .where { flex: none; }
 .caller-list .method { flex: none; color: var(--muted); }
 .caller-list .call { overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
+/* ${...} の値 */
+.r4 { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.tag.var { font-family: var(--mono); color: var(--c-var); cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag.var.open { color: var(--muted); border-style: dashed; }
+.tag.var:hover { border-color: var(--accent); }
+.var-list { padding: 4px 0 2px 14px; max-height: 200px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.var { border-radius: 4px; }
+.var.flash { animation: var-flash 1.2s ease-out; }
+@keyframes var-flash { from { background: var(--mark); } to { background: transparent; } }
+.var-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.var-name { font-weight: 600; }
+.var-value { font-size: 11.5px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel-2); white-space: pre; }
+.var-note, .var-why { color: var(--muted); font-size: 12px; }
+.var-sites { list-style: none; margin: 2px 0 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); }
+.var-site { padding: 2px 4px; cursor: pointer; border-radius: 4px; }
+.var-site:hover { background: var(--panel-2); }
+.var-site:hover > .var-r1 .where { color: var(--accent); text-decoration: underline; }
+.var-r1, .var-r2 { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; min-width: 0; }
+.var-r2 { flex-wrap: wrap; white-space: normal; }
+.var-r1 .where { flex: none; }
+.var-r1 .method { flex: none; color: var(--muted); }
+.var-r1 .call { overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
+.var-kind { font-size: 11px; line-height: 15px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--border); flex: none; }
+.k-CONSTANT > .var-r2 .var-kind { color: var(--t-insert); border-color: color-mix(in srgb, var(--t-insert) 45%, transparent); }
+.k-PARAMETER > .var-r2 .var-kind { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.k-UNKNOWN > .var-r2 .var-kind { color: var(--muted); border-style: dashed; }
+.var-origin { font-size: 11px; }
+.var-values { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.var-value.up { border-style: dashed; }
+.var-pending { color: var(--muted); font-size: 11px; line-height: 18px; }
+.var-up { margin-top: 2px; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .detail-actions button { font-size: 13px; padding: 2px 10px; }
 .code-toolbar {
@@ -526,6 +570,14 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .xd { color: var(--c-comment); }
 .an { color: var(--c-attr); font-weight: 600; }
 .cn { color: var(--c-var); }
+/* Java: 型、メソッドの呼び出しと宣言、true / false / null、文字列の中の SQL の語、エスケープ、Javadoc のタグ */
+.jt { color: var(--c-type); }
+.jf { color: var(--c-func); }
+.jd { color: var(--c-func); font-weight: 700; }
+.jl { color: var(--c-number); font-weight: 600; }
+.jk { color: var(--c-keyword); font-weight: 600; }
+.je { color: var(--c-number); font-weight: 600; }
+.jc { color: var(--c-comment); font-weight: 700; font-style: italic; }
 .code .line.sep { background: var(--panel-2); }
 /* ファイル全体の表示: 文の範囲と、文の頭の名前の行 */
 .code .line.stmt .ln { box-shadow: inset -3px 0 0 var(--border); }
@@ -625,6 +677,7 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .note { color: var(--muted); font-size: 13px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .field { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
+.field-check { margin-top: 14px; }
 .field input { font-family: var(--mono); font-weight: 400; }
 .presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .warnings-list {
@@ -660,7 +713,7 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .col-table td.num { width: 3em; }
 button.count.clause { --type-color: var(--accent); }
 
-/* 右の欄のタブ（SQL とソース） */
+/* 右の欄のタブ（SQL、呼び出しの流れ、ソース） */
 .pane-tabs button:disabled { opacity: .45; cursor: default; }
 .pane-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .source-toolbar {
@@ -733,3 +786,40 @@ button.count.clause { --type-color: var(--accent); }
 .b-count.zero { color: var(--warn); }
 .b-preview { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .b-preview code { font-size: 12px; padding: 2px 6px; border-radius: 4px; background: var(--panel); }
+
+/* 選んだ文に合わせて変わるタブ（SQL、呼び出しの流れ）と、押したファイルを表示するソースのタブを、線で分ける */
+.pane-sep { flex: none; width: 1px; margin: 9px 6px; background: var(--border); }
+.source-tab-name { display: inline-block; max-width: 14em; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-size: 12px; font-weight: 400; color: var(--muted); }
+.source-tab-name:empty { display: none; }
+
+/* 呼び出しの流れ */
+.flow-body { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 0 14px 32px; font-size: 13px; }
+/* 入口から文までの経路。スクロールしても上に残す */
+.flow-path {
+  position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px;
+  margin: 0 -14px; padding: 6px 14px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12.5px;
+}
+.flow-path-step { font-size: 12.5px; }
+.flow-path-stmt { font-weight: 600; }
+.flow-path-more { color: var(--muted); cursor: default; }
+.flow-head { margin: 10px 0 8px; }
+.flow-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; font-weight: 600; margin-bottom: 6px; overflow-wrap: anywhere; }
+.flow-help { margin-left: 4px; padding: 0 7px; border-radius: 999px; font-weight: 600; }
+.flow-chips, .flow-callers { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.flow-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+.flow-chip.selected { border-color: var(--accent); background: var(--accent-weak); box-shadow: inset 0 0 0 1px var(--accent); }
+.flow-chip.loop { opacity: .7; }
+.flow-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.flow-chip-where { flex: none; color: var(--muted); font-size: 11px; }
+.flow-link { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 5px 0; color: var(--muted); font-size: 12px; }
+.flow-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.flow-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding: 6px 10px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+.flow-step { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 1.7em; height: 1.7em; border-radius: 999px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; }
+.flow-where { margin-left: auto; font-size: 12px; }
+.flow-code { flex: none; position: relative; max-height: 22em; padding: 6px 0 8px; border-bottom: 1px solid var(--border); }
+.flow-clip { padding: 2px 12px 6px; color: var(--muted); font-family: var(--font); font-size: 12px; }
+.flow-callers, .flow-end { padding: 6px 10px 8px; }
+.flow-end { display: flex; align-items: center; gap: 6px; }
+.flow-callers-label { margin-right: 2px; color: var(--muted); font-size: 12px; }
+.callers-flow { margin: 4px 0 0; }
+.callers-pending { padding: 2px 0 0 14px; font-size: 12px; }

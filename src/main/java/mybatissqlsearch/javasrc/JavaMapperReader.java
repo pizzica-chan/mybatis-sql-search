@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -45,6 +46,9 @@ public final class JavaMapperReader {
             "SelectProvider", "SELECT", "InsertProvider", "INSERT", "UpdateProvider", "UPDATE",
             "DeleteProvider", "DELETE");
     private static final String MYBATIS_ANNOTATIONS = "org.apache.ibatis.annotations";
+    /** 文を書くアノテーション（@Select、@SelectProvider、@org.apache.ibatis.annotations.Select など）がありそうか */
+    private static final java.util.regex.Pattern STATEMENT_MARK =
+            java.util.regex.Pattern.compile("(?:@|annotations\\.)(?:Select|Insert|Update|Delete)");
 
     private final JavaSources sources;
     private final SqlResolver resolver;
@@ -57,6 +61,14 @@ public final class JavaMapperReader {
         this.resolver = resolver;
         this.warn = warn;
         this.evaluator = new ExprEvaluator(sources);
+    }
+
+    /** Provider の文と、SQL を作る Provider のメソッド */
+    private final Map<ResolvedStatement, MethodDeclaration> providerMethods = new IdentityHashMap<>();
+
+    /** Provider の文の、SQL を作る Provider のメソッド。Provider の文でないか、メソッドが見つからなければ null */
+    public MethodDeclaration providerMethod(ResolvedStatement statement) {
+        return providerMethods.get(statement);
     }
 
     /** 文を読めた Java のソースの数。 */
@@ -74,8 +86,8 @@ public final class JavaMapperReader {
             }
             String text = sources.textOnce(file);
             // MyBatis のアノテーションを使わないファイルは解析しない（大きなプロジェクトでも速く読むため）
-            if (!text.contains(MYBATIS_ANNOTATIONS) || !(text.contains("@Select") || text.contains("@Insert")
-                    || text.contains("@Update") || text.contains("@Delete"))) {
+            // import せずに完全な名前で書いたアノテーション（@org.apache.ibatis.annotations.Select）も読む
+            if (!text.contains(MYBATIS_ANNOTATIONS) || !STATEMENT_MARK.matcher(text).find()) {
                 continue;
             }
             Optional<CompilationUnit> unit;
@@ -214,13 +226,18 @@ public final class JavaMapperReader {
 
         Optional<Expression> typeExpr = member(a, "type").or(() -> member(a, "value"));
         String sql = "";
+        MethodDeclaration providerBody = null;
         if (typeExpr.isEmpty() || !(typeExpr.get() instanceof ClassExpr classExpr)) {
             notes.add("Provider のクラスが指定されていません（設定の defaultSqlProviderType を使う書き方）。SQL を推定できません。");
         } else {
             String providerName = classExpr.getType().asString();
             Optional<JavaSources.TypeLocation> provider = evaluator.resolveType(providerName, ctx);
             String methodName = member(a, "method").map(e -> evaluator.eval(e, ctx)).orElse("");
-            if (provider.isEmpty()) {
+            if (provider.isEmpty() && providerName.replaceFirst("^.*\\.", "").equals("SqlProviderAdapter")) {
+                notes.add("MyBatis Dynamic SQL の SqlProviderAdapter を使う文です。呼び出し元が Java で組み立てた SQL"
+                        + "（SelectStatementProvider など）をそのまま実行するので、SQL は呼び出し元ごとに違います。"
+                        + "この文の SQL とテーブルは表示できません。");
+            } else if (provider.isEmpty()) {
                 notes.add("Provider のクラス " + providerName + " のソースがフォルダの中に見つかりません。SQL を推定できません。");
             } else {
                 Optional<ProviderMethod> pm = findProviderMethod(provider.get(), methodName, method.getNameAsString());
@@ -238,8 +255,10 @@ public final class JavaMapperReader {
                     // 親クラスに書いたメソッドは、親クラスのファイルの import や定数で値を決める
                     JavaSources.TypeLocation p = pm.get().location();
                     MethodDeclaration body = pm.get().method();
+                    providerBody = body;
                     evaluator.takeGuessed();
-                    sql = evaluator.evalMethod(body, new ExprEvaluator.Ctx(p.unit(), p.type(), body));
+                    // this は Provider に指定したクラス。親クラスのメソッドから呼ぶ table() なども、子クラスで上書きしたものを使う
+                    sql = evaluator.evalMethod(body, new ExprEvaluator.Ctx(p.unit(), p.type(), body, provider.get()));
                     boolean guessed = evaluator.takeGuessed();
                     notes.add("Provider のメソッド " + p.type().getNameAsString() + "#" + body.getNameAsString()
                             + " のソースから推定した SQL です。if の中で足す句も、すべて含めています。"
@@ -261,8 +280,13 @@ public final class JavaMapperReader {
         }
         resolved = withSelectKey(method, ctx, resolved);
         addMethodNotes(method, notes);
-        return new ResolvedStatement(file, sources.relative(file), namespace, method.getNameAsString(), sqlType,
-                databaseId, SqlStatement.Source.PROVIDER, start, end, resolved, raw.toString(), notes);
+        ResolvedStatement statement = new ResolvedStatement(file, sources.relative(file), namespace,
+                method.getNameAsString(), sqlType, databaseId, SqlStatement.Source.PROVIDER, start, end, resolved,
+                raw.toString(), notes);
+        if (providerBody != null) {
+            providerMethods.put(statement, providerBody);
+        }
+        return statement;
     }
 
     /**
