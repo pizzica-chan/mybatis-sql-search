@@ -234,6 +234,10 @@ final class WebServer {
             long unparsed = r.statements().stream().filter(s -> !s.analysis().parsed()).count();
             m.put("unparsed", unparsed);
             m.put("warnings", r.warnings().size());
+            // 読めていない呼び出しと条件。CRUD 表、列の使われ方、影響範囲の上に、結果に入っていないものがあることを出す
+            m.put("unresolvedCalls", r.unresolvedCalls().stream().mapToInt(u -> u.callers().size()).sum());
+            m.put("exampleClasses", r.exampleClasses());
+            m.put("kotlinFiles", r.kotlinFiles());
             m.put("loadedAt", snap.loadedAt().format(TIME));
         }
         m.put("recentFolders", settings.recentFolders());

@@ -393,6 +393,7 @@ function renderTables() {
     summary.append(el('br'), `うち ${r.unparsed} 件の文は構文解析できませんでした。これらの文のテーブルは、FROM などの直後の名前から推定しています。`,
       el('button', { type: 'button', class: 'linkish', text: 'その文を見る', onclick: () => addFilter('parse', 'ng') }));
   }
+  summary.append(...gapNotes('tables'));
   const f = $('crud-filter').value.trim().toLowerCase();
   const { key, desc } = ui.crudSort;
   const rows = r.rows.filter((row) => !f || row.name.toLowerCase().includes(f));
@@ -463,6 +464,7 @@ function renderColumns() {
     summary.append(el('br'), `うち ${r.unparsed} 件の文は構文解析できなかったので、列を数えていません。`,
       el('button', { type: 'button', class: 'linkish', text: 'その文を見る', onclick: () => addFilter('parse', 'ng') }));
   }
+  summary.append(...gapNotes('columns'));
   if (r.rows.some((row) => row.name.startsWith('?.'))) {
     summary.append(el('br'), '「?.列」は、どのテーブルの列かが決まらない列です（FROM と JOIN にテーブルなどを 2 つ以上書いた SELECT で、テーブルを付けずに書いた列など）。');
   }
@@ -601,6 +603,7 @@ function renderImpact() {
     summary.append(el('br'), `文が多いので、ファイルの順に先頭の ${r.statements.length} 件だけを調べました。`);
   }
   if (r.truncated) summary.append(el('br'), impactLimitNote(r));
+  summary.append(...gapNotes('impact'));
 
   const body = [];
   for (const [kind, label] of IMPACT_GROUPS) {
@@ -767,7 +770,9 @@ function impactStatementTree(r, s) {
           c.via ? impactViaBadge(c.via) : null));
       }
     }
-    if (!s.callers.length) list.append(el('li', { class: 'imp-leaf', text: 'Java のコードに呼び出し元が見つかりません。' }));
+    if (!s.callers.length) {
+      list.append(el('li', { class: 'imp-leaf', text: `Java のコードに呼び出し元が見つかりません。${CALLERS_NONE_NOTE}` }));
+    }
     node.append(list);
   });
   return node;
@@ -2385,7 +2390,8 @@ function renderFlow() {
         f.starts.length ? el('button', {
           type: 'button', class: 'icon-btn flow-help', text: '?', 'aria-label': '呼び出しの流れの見方', 'data-tip': FLOW_HELP,
         }) : null),
-      f.starts.length ? f.startBox : el('p', { class: 'muted', text: 'Java のコードに、この文の呼び出し元が見つかりません。' })),
+      f.starts.length ? f.startBox
+        : el('p', { class: 'muted', text: `Java のコードに、この文の呼び出し元が見つかりません。${CALLERS_NONE_NOTE}` })),
     f.chainBox);
 }
 
@@ -4037,14 +4043,36 @@ const CALLERS_FROM_GRAPH = '呼び出し元の検索では見つからず、影�
 const CALLERS_PENDING = '呼び出しの木を作っています。作り終えたら、呼び出しの木で見つけた呼び出し元を足します。';
 
 /** 文を呼び出している Java のコードの一覧。押すと、そのファイルを開く（エディタを設定していれば、その行を開く） */
+/** 呼び出し元が見つからないときに添える但し書き。見つからないことを、使われていないことと取り違えないように */
+const CALLERS_NONE_NOTE = '見つからなくても、使われていないとは限りません。リフレクション、メソッドの戻り値から組み立てた'
+  + '文の id、Kotlin のソースからの呼び出しは探していません。';
+
+/**
+ * 結果に入っていない呼び出しや列があることの知らせ。CRUD 表（tables）、列の使われ方（columns）、影響範囲（impact）の
+ * 上に出す。無ければ空の配列
+ */
+function gapNotes(view) {
+  const s = ui.appState || {};
+  const parts = [];
+  if (s.unresolvedCalls) {
+    const what = view === 'impact' ? '経路' : view === 'columns' ? '列' : 'テーブル';
+    parts.push(`SQL の見つからない mapper の呼び出しが ${s.unresolvedCalls} か所あります（ライブラリが作る文など）。`
+      + `その呼び出しの${what}は、ここに入っていません。`);
+  }
+  if (view === 'columns' && s.exampleClasses) {
+    parts.push('MyBatis Generator の Example で組み立てる条件の列は、数えていません。');
+  }
+  if (s.kotlinFiles) parts.push(`Kotlin のソース ${s.kotlinFiles} 個は読んでいません。`);
+  if (!parts.length) return [];
+  return [el('br'), parts.join(''),
+    el('button', { type: 'button', class: 'linkish', text: '警告を見る', onclick: () => showWarnings() })];
+}
+
 function renderCallers(d) {
   if (!d.callers.length) {
-    return el('div', {
-      class: 'muted callers-none',
-      text: d.callersPending ? `呼び出し元: まだ見つかりません。${CALLERS_PENDING}` : '呼び出し元: Java のコードには見つかりません',
-      title: 'mapper の型の変数からの呼び出しと、SqlSession に文の id を文字列で渡す呼び出しを探しています。'
-        + 'リフレクションや、メソッドの戻り値から id を組み立てて渡す呼び出しは見つけられません',
-    });
+    return el('div', { class: 'muted callers-none' },
+      d.callersPending ? `呼び出し元: まだ見つかりません。${CALLERS_PENDING}`
+        : `呼び出し元: Java のコードには見つかりません。${CALLERS_NONE_NOTE}`);
   }
   return el('details', { class: 'cols callers', open: '' },
     el('summary', { text: `呼び出し元（${d.callers.length}）` }),

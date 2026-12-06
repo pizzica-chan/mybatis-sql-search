@@ -90,6 +90,20 @@ public final class CallerFinder {
 
     private static final String VAR_UNKNOWN = Declarations.VAR_UNKNOWN;
 
+    /**
+     * SQL の見つからない mapper の呼び出し。キーは「namespace.メソッド名」か、SqlSession に渡した文の id。
+     * MyBatis-Plus の BaseMapper のようにライブラリが作る文や、jar の中の mapper の文を呼んでいる所
+     */
+    private final Map<String, List<Caller>> unresolved = new LinkedHashMap<>();
+    /** ソースのどこかで default メソッドとして書いたメソッドの名前。mapper の default メソッドの呼び出しは、文が無くてよい */
+    private final Set<String> defaultMethodNames = new HashSet<>();
+    private static final Pattern DEFAULT_METHOD = Pattern.compile(
+            "\\bdefault\\s+[\\w<>\\[\\],.?\\s]+?\\s([A-Za-z_$][\\w$]*)\\s*\\(");
+    private static final Set<String> OBJECT_METHODS = Set.of(
+            "toString", "equals", "hashCode", "getClass", "notify", "notifyAll", "wait");
+    /** SqlSession に渡した文の id として読む形（namespace.id） */
+    private static final Pattern DOTTED_ID = Pattern.compile("[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+");
+
     private final Declarations declarations = new Declarations();
 
     /**
@@ -193,6 +207,24 @@ public final class CallerFinder {
             }
         }
         this.mapperNames = namesPattern();
+    }
+
+    /**
+     * ライブラリの型を継承しただけで文のできる mapper（MyBatis-Plus の BaseMapper を継承した UserMapper など）を、
+     * 文が無くても mapper として扱う。その型の変数からの呼び出しは、SQL の見つからない呼び出しとして記録する
+     */
+    public void addLibraryMappers(Collection<String> names) {
+        for (String ns : names) {
+            idsByNamespace.computeIfAbsent(ns, k -> new LinkedHashSet<>());
+            namespacesBySimple.computeIfAbsent(ns.substring(ns.lastIndexOf('.') + 1), k -> new LinkedHashSet<>())
+                    .add(ns);
+        }
+        this.mapperNames = namesPattern();
+    }
+
+    /** {@link #find} で見つけた、SQL の見つからない mapper の呼び出し */
+    public Map<String, List<Caller>> unresolvedCalls() {
+        return unresolved;
     }
 
     private Pattern namesPattern() {
@@ -370,6 +402,12 @@ public final class CallerFinder {
                 progress.accept(count);
             }
             String text = sources.textOnce(file);
+            if (text.contains("default")) {
+                java.util.regex.Matcher dm = DEFAULT_METHOD.matcher(text);
+                while (dm.find()) {
+                    defaultMethodNames.add(dm.group(1));
+                }
+            }
             // mapper の名前が出てこず、文の id や SqlSession のメソッドと同じ名前のメソッドも呼んでいないファイルは解析しない。
             // Mappers.user().findById(id) のように、mapper の名前を書かずに呼ぶファイルもある
             if (!mapperNames.matcher(text).find() && !callsStatementName(text)) {
@@ -383,11 +421,62 @@ public final class CallerFinder {
         scanSubclasses(out, subclassCandidates);
         resolvePending(out);
         resolveTypeVariableCalls(out);
+        dropResolvedCalls(out);
         // あとで決めた呼び出しも、ファイルと行の順に並べる
         for (List<Caller> list : out.values()) {
             list.sort(java.util.Comparator.comparing(Caller::relativePath).thenComparingInt(Caller::line));
         }
         return out;
+    }
+
+    /**
+     * SQL の見つからない呼び出しから、あとで文に決まった呼び出し（親クラスのフィールドや型変数からの呼び出し）と、
+     * どこかの default メソッドと同じ名前のメソッドの呼び出しを除く
+     */
+    private void dropResolvedCalls(Map<String, List<Caller>> out) {
+        Set<String> found = new HashSet<>();
+        for (List<Caller> list : out.values()) {
+            for (Caller c : list) {
+                found.add(c.relativePath() + ":" + c.line());
+            }
+        }
+        unresolved.entrySet().removeIf(e -> {
+            String key = e.getKey();
+            boolean mapperCall = key.indexOf('#') > 0;
+            if (mapperCall && defaultMethodNames.contains(key.substring(key.indexOf('#') + 1))) {
+                return true;
+            }
+            e.getValue().removeIf(c -> found.contains(c.relativePath() + ":" + c.line()));
+            return e.getValue().isEmpty();
+        });
+        for (List<Caller> list : unresolved.values()) {
+            list.sort(java.util.Comparator.comparing(Caller::relativePath).thenComparingInt(Caller::line));
+        }
+    }
+
+    /**
+     * 文の見つからない、mapper の型の変数からの呼び出しを記録する。キーは「namespace#メソッド名」。
+     * 型の分からない変数と、宣言の見えない名前（親クラスのフィールドなど）からの呼び出しは、誤って記録しないように除く
+     */
+    private void noteUnresolved(CompilationUnit unit, Expression scope, String method, Node at) {
+        if (scope instanceof ThisExpr || scope instanceof com.github.javaparser.ast.expr.SuperExpr
+                || OBJECT_METHODS.contains(method) || undeclaredName(scope, at) != null) {
+            return;
+        }
+        String type = typeOf(scope, at);
+        if (type == null || type.isEmpty() || type.equals(VAR_UNKNOWN)) {
+            return;
+        }
+        Set<String> ns = namespaces(unit, typeVariableBound(type, at));
+        if (ns.isEmpty()) {
+            return;
+        }
+        for (String n : ns) {
+            if (!callTargets(n, method).isEmpty()) {
+                return;
+            }
+        }
+        addCaller(unresolved, ns.iterator().next() + "#" + method, callerAt(at));
     }
 
     /** 文の id か SqlSession のメソッドと同じ名前のメソッドを、呼び出すか参照しているか */
@@ -605,6 +694,23 @@ public final class CallerFinder {
             }
         }
         return false;
+    }
+
+    /** 呼び出しの相手が、SqlSession（SqlSessionTemplate を含む）の型で宣言した変数か */
+    private boolean sessionReceiver(MethodCallExpr call) {
+        Expression scope = call.getScope().orElse(null);
+        String name = scope instanceof NameExpr n ? n.getNameAsString()
+                : scope instanceof FieldAccessExpr f && f.getScope() instanceof ThisExpr ? f.getNameAsString() : null;
+        if (name == null) {
+            return false;
+        }
+        String declared = declarations.declaredType(call, name, false);
+        if (declared == null) {
+            return false;
+        }
+        String simple = declared.replaceAll("<.*", "");
+        simple = simple.substring(simple.lastIndexOf('.') + 1);
+        return simple.equals("SqlSession") || simple.equals("SqlSessionTemplate");
     }
 
     /** 文字列を + でつないだ式を、つないだ順の部品に分ける */
@@ -901,9 +1007,13 @@ public final class CallerFinder {
         }
         for (MethodCallExpr call : unit.get().findAll(MethodCallExpr.class)) {
             try {
-                for (Map.Entry<String, String> t : targets(unit.get(), call).entrySet()) {
+                Map<String, String> found = targets(unit.get(), call);
+                for (Map.Entry<String, String> t : found.entrySet()) {
                     Caller caller = callerAt(call);
                     addCaller(out, t.getKey(), t.getValue().isEmpty() ? caller : caller.withNote(t.getValue()));
+                }
+                if (found.isEmpty() && call.getScope().isPresent()) {
+                    noteUnresolved(unit.get(), call.getScope().get(), call.getNameAsString(), call);
                 }
             } catch (RuntimeException e) {
                 // 1 つの呼び出しで失敗しても、ほかの呼び出しは調べる
@@ -923,6 +1033,9 @@ public final class CallerFinder {
                             || subsOf.containsKey(own)) ? callTargets(own, ref.getIdentifier()) : List.of();
                 } else {
                     targets = mapperTargets(unit.get(), ref.getScope(), ref.getIdentifier(), ref);
+                    if (targets.isEmpty()) {
+                        noteUnresolved(unit.get(), ref.getScope(), ref.getIdentifier(), ref);
+                    }
                 }
                 for (String fullId : targets) {
                     addCaller(out, fullId, callerAt(ref));
@@ -1184,7 +1297,13 @@ public final class CallerFinder {
                     String full = prefix + id;
                     int dot = full.lastIndexOf('.');
                     if (dot > 0) {
-                        statementsOf(full.substring(0, dot), full.substring(dot + 1), 0).forEach(f -> result.put(f, ""));
+                        Set<String> stmts = statementsOf(full.substring(0, dot), full.substring(dot + 1), 0);
+                        stmts.forEach(f -> result.put(f, ""));
+                        if (stmts.isEmpty() && DOTTED_ID.matcher(full).matches()
+                                && (idsByNamespace.containsKey(full.substring(0, dot)) || sessionReceiver(call))) {
+                            // 読み込んだ mapper に無い id か、読み込んでいない namespace（jar の中の mapper など）の id
+                            addCaller(unresolved, full, callerAt(call));
+                        }
                     } else if (namespacesById.getOrDefault(full, Set.of()).size() == 1) {
                         // MyBatis は、namespace を省いた id でも、その id の文が 1 つだけなら探せる（2 つ以上ならエラーにする）
                         result.put(namespacesById.get(full).iterator().next() + "." + full, "");

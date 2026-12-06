@@ -80,6 +80,10 @@ class WebServerTest {
         assertTrue(body.contains("\"statements\":31"), body);
         assertTrue(body.contains("\"mapperFiles\":4"), body);
         assertTrue(body.contains("\"warnings\":6"), body);
+        // 結果に入っていない呼び出しや列があることを画面に出すための数
+        assertTrue(body.contains("\"unresolvedCalls\":0"), body);
+        assertTrue(body.contains("\"exampleClasses\":0"), body);
+        assertTrue(body.contains("\"kotlinFiles\":0"), body);
         assertTrue(body.contains("\"recentFolders\":[\""), body);
     }
 

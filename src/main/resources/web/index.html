@@ -20,7 +20,7 @@
     <button type="submit" id="load" class="primary" data-tip="指定したフォルダの下の mapper XML と Java のソースを読み込みます。読み込んだあとにファイルを変えたら、もう一度押してください。">読み込み</button>
   </form>
   <div class="top-actions">
-    <button type="button" id="warnings-btn" class="ghost warn" hidden data-tip="読み込んだときに見つかった、解析できなかったファイルや、MyBatis で実行するとエラーになる書き方の一覧を表示します。">警告 <span id="warnings-count"></span></button>
+    <button type="button" id="warnings-btn" class="ghost warn" hidden data-tip="読み込んだときに見つかった、解析できなかったファイル、MyBatis で実行するとエラーになる書き方、このツールが読まないソースや SQL の見つからない mapper の呼び出しの一覧を表示します。">警告 <span id="warnings-count"></span></button>
     <button type="button" id="layout-btn" class="ghost" data-tip="SQL の一覧と詳細（右の欄のタブ）を、左右に並べるか、上下に並べるかを切り替えます。">上下に並べる</button>
     <button type="button" id="settings-btn" class="ghost" data-tip="「ファイルを開く」で使うエディタのコマンドを指定します。">設定</button>
     <button type="button" id="quit-btn" class="ghost" data-tip="このアプリを終了します。">終了</button>
@@ -273,7 +273,7 @@
 
 <dialog id="warnings-dialog" class="dialog wide">
   <h2>読み込み時の警告</h2>
-  <p class="note">解析できなかったファイルや、参照先が見つからない include のように、MyBatis で実行するとエラーになる書き方の一覧です。</p>
+  <p class="note">解析できなかったファイル、参照先が見つからない include のように MyBatis で実行するとエラーになる書き方、このツールが読まないもの（Kotlin のソース、ライブラリが作る文など）と SQL の見つからない mapper の呼び出しの一覧です。読まないものや SQL の見つからない呼び出しがあると、検索、呼び出し元、影響範囲、CRUD 表に、その分が出ません。</p>
   <input id="warnings-filter" type="search" placeholder="絞り込み" spellcheck="false">
   <ul id="warnings-list" class="warnings-list mono"></ul>
   <div class="dialog-actions">
