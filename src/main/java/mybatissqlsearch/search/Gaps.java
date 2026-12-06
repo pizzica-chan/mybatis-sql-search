@@ -7,6 +7,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import mybatissqlsearch.model.LibraryType;
 import mybatissqlsearch.model.LoadResult;
+import mybatissqlsearch.model.SqlStatement;
 import mybatissqlsearch.model.UnresolvedCall;
 
 /**
@@ -15,8 +16,11 @@ import mybatissqlsearch.model.UnresolvedCall;
  *
  * @param libraries       作る文（SQL がソースに無い文）が検索に一致しうるライブラリの名前（名前の順）
  * @param unresolvedCalls 検索に一致しうる、SQL の見つからない mapper の呼び出しの数（呼び出している所の数）
+ * @param routines        ストアドプロシージャか関数を呼ぶ文のうち、テーブルと列の条件を除けば検索に一致する文の数。
+ *                        その中で使うテーブルと列は、CRUD 表と列の使われ方の表に入っていない
+ * @param routinesOutside routines のうち、検索に一致しない文の数。テーブルと列の条件で外れて、SQL の一覧と影響範囲に入っていない
  */
-public record Gaps(List<String> libraries, int unresolvedCalls) {
+public record Gaps(List<String> libraries, int unresolvedCalls, int routines, int routinesOutside) {
 
     public static Gaps of(LoadResult r, SearchQuery query) {
         Map<String, LibraryType> typeOf = new HashMap<>();
@@ -36,6 +40,16 @@ public record Gaps(List<String> libraries, int unresolvedCalls) {
                 calls += u.callers().size();
             }
         }
-        return new Gaps(List.copyOf(libraries), calls);
+        int routines = 0;
+        int routinesOutside = 0;
+        for (SqlStatement s : r.statements()) {
+            if (!s.analysis().routines().isEmpty() && query.matchesIgnoringTables(s)) {
+                routines++;
+                if (!query.matches(s)) {
+                    routinesOutside++;
+                }
+            }
+        }
+        return new Gaps(List.copyOf(libraries), calls, routines, routinesOutside);
     }
 }

@@ -331,7 +331,26 @@ public final class SearchQuery {
 
     /** 種類の絞り込みを除いた条件で一致するか。種類ごとの件数を数えるのに使う。 */
     public boolean matchesIgnoringType(SqlStatement s) {
+        return matchesIgnoringType(s, false);
+    }
+
+    /**
+     * テーブルと列の条件（table:、update:、col: など。否定の条件は除く）を除いて一致するか。
+     * 中で使うテーブルの分からない文（ストアドプロシージャを呼ぶ文）が、この検索に一致しうるかを決めるのに使う
+     */
+    public boolean matchesIgnoringTables(SqlStatement s) {
+        return options.types().contains(s.type()) && matchesIgnoringType(s, true);
+    }
+
+    private static boolean isTableFilter(Filter f) {
+        return !f.negate() && (TABLE_KINDS.contains(f.kind()) || f.kind().equals("col"));
+    }
+
+    private boolean matchesIgnoringType(SqlStatement s, boolean ignoreTables) {
         for (Filter f : filters) {
+            if (ignoreTables && isTableFilter(f)) {
+                continue;
+            }
             if (filterMatches(f, s) == f.negate()) {
                 return false;
             }

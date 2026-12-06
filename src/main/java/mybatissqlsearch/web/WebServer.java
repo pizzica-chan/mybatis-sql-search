@@ -1411,14 +1411,16 @@ final class WebServer {
 
     /**
      * この検索の結果に入っていないかもしれないもの。ライブラリが作る文（libraries）と、SQL の見つからない mapper の
-     * 呼び出しの数（unresolvedCalls）。MyBatis-Plus のようにテーブルを推定できるものは検索のテーブルの条件と
-     * 一致するときだけ数える。推定できないものはいつも数える
+     * 呼び出しの数（unresolvedCalls）と、ストアドプロシージャか関数を呼ぶ文の数（routines、routinesOutside）。
+     * 数え方は {@link Gaps} に書いた
      */
     static Map<String, Object> gaps(LoadResult r, SearchQuery query) {
         Gaps g = Gaps.of(r, query);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("libraries", g.libraries());
         m.put("unresolvedCalls", g.unresolvedCalls());
+        m.put("routines", g.routines());
+        m.put("routinesOutside", g.routinesOutside());
         return m;
     }
 

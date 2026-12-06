@@ -222,6 +222,10 @@ public final class MapperScanner {
             searchText += "\n" + key;
             analysis = withSelectKey(analysis, key);
         }
+        if (!analysis.routines().isEmpty()) {
+            notes.add("ストアドプロシージャか関数（" + String.join("、", analysis.routines()) + "）を呼んでいます。"
+                    + "その中で使うテーブルと列は分からないので、テーブルと列の条件の検索、CRUD 表、列の使われ方の表には入りません。");
+        }
         return new SqlStatement(r.file(), r.relativePath(), r.namespace(), r.id(), r.type(), r.databaseId(),
                 r.source(), r.startLine(), r.endLine(), sql.annotated(), sql.plain(),
                 searchText, r.raw(), List.copyOf(notes), analysis, List.copyOf(callers),
@@ -291,7 +295,7 @@ public final class MapperScanner {
         k.columns().forEach((c, cl) -> columns.computeIfAbsent(c, x -> java.util.EnumSet.noneOf(SqlAnalysis.Clause.class))
                 .addAll(cl));
         return new SqlAnalysis(analysis.parsed(), analysis.heuristic(), analysis.error(), analysis.variants(),
-                analysis.failed(), tables, columns);
+                analysis.failed(), tables, columns, analysis.routines());
     }
 
     /** mapper XML なら読み込んで返す。mybatis-config.xml なら properties を読んで null を返す。 */

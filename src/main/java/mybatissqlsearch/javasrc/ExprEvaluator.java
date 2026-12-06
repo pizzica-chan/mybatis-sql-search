@@ -4,6 +4,8 @@ import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.EnumConstantDeclaration;
+import com.github.javaparser.ast.body.EnumDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
@@ -46,7 +48,8 @@ import java.util.Set;
  * Java の式を、文字列の値として評価する。アノテーションの SQL と、Provider のメソッドが組み立てる SQL に使う。
  *
  * <p>評価できるのは、文字列リテラル、テキストブロック、+ による連結、配列（MyBatis と同じく空白でつなぐ）、定数、
- * ローカル変数（+= や StringBuilder#append の積み重ねを含む）、String.format / String.join、同じクラスのメソッドの戻り値。
+ * ローカル変数（+= や StringBuilder#append の積み重ねを含む）、String.format / String.join、同じクラスのメソッドの戻り値、
+ * enum の定数の name() と final のフィールド（Sort.NAME.column、Sort.NAME.getColumn()）。
  * 値が分からない部分（メソッドの引数など）は ${式} の形で残す。
  */
 final class ExprEvaluator {
@@ -215,7 +218,42 @@ final class ExprEvaluator {
                 return v.get();
             }
         }
-        return unknown(f);
+        return enumMemberValue(f.getScope(), f.getNameAsString(), false, ctx).orElseGet(() -> unknown(f));
+    }
+
+    /**
+     * Sort.NAME.column、Sort.NAME.getColumn()、Sort.NAME.name() のような、enum の定数のフィールドとメソッドの値。
+     * scope が enum の定数でないときと、値を書いた式が見つからないときは空
+     */
+    private Optional<String> enumMemberValue(Expression scope, String member, boolean method, Ctx ctx) {
+        if (!(scope instanceof FieldAccessExpr f)) {
+            return Optional.empty();
+        }
+        Optional<JavaSources.TypeLocation> type = resolveType(f.getScope().toString(), ctx);
+        if (type.isEmpty() || !(type.get().type() instanceof EnumDeclaration en)) {
+            return Optional.empty();
+        }
+        Optional<EnumConstantDeclaration> c = en.getEntries().stream()
+                .filter(x -> x.getNameAsString().equals(f.getNameAsString())).findFirst();
+        if (c.isEmpty()) {
+            return Optional.empty();
+        }
+        if (method && member.equals("name")) {
+            return Optional.of(c.get().getNameAsString());
+        }
+        String field = method ? EnumFields.getterField(en, List.of(c.get()), member) : member;
+        if (field == null) {
+            return Optional.empty();
+        }
+        Expression e = EnumFields.value(en, c.get(), field).expr();
+        if (e == null || !visiting.add(e)) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(eval(e, new Ctx(type.get().unit(), en, null)));
+        } finally {
+            visiting.remove(e);
+        }
     }
 
     private String evalCall(MethodCallExpr m, Ctx ctx) {
@@ -307,6 +345,12 @@ final class ExprEvaluator {
             // new StringBuilder().append("a").append("b") のように、変数に入れずにつなげた append
             if (name.equals("append") && args.size() == 1) {
                 return eval(scope.get(), ctx) + eval(args.get(0), ctx);
+            }
+            if (args.isEmpty()) {
+                Optional<String> v = enumMemberValue(scope.get(), name, true, ctx);
+                if (v.isPresent()) {
+                    return v.get();
+                }
             }
         }
         // SQL の一部を組み立てる補助のメソッド。同じクラスと外側のクラス、親クラス、static import したメソッドと、

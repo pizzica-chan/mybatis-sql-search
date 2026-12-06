@@ -82,6 +82,7 @@ public final class SqlAnalyzer {
     public static SqlAnalysis analyze(List<String> variants, String fallback, String type) {
         Map<String, Set<Op>> tables = new LinkedHashMap<>();
         Map<String, Set<Clause>> columns = new LinkedHashMap<>();
+        Set<String> routines = new LinkedHashSet<>();
         String firstError = null;
         int parsed = 0;
         int failed = 0;
@@ -92,10 +93,12 @@ public final class SqlAnalyzer {
             // 途中で失敗した文の結果を混ぜないように、文ごとに集めてから足す
             Map<String, Set<Op>> t = new LinkedHashMap<>();
             Map<String, Set<Clause>> c = new LinkedHashMap<>();
+            Set<String> r = new LinkedHashSet<>();
             try {
-                collect(parse(sql), t, c);
+                collect(parse(sql), t, c, r);
                 t.forEach((k, v) -> tables.computeIfAbsent(k, x -> EnumSet.noneOf(Op.class)).addAll(v));
                 c.forEach((k, v) -> columns.computeIfAbsent(k, x -> EnumSet.noneOf(Clause.class)).addAll(v));
+                routines.addAll(r);
                 parsed++;
             } catch (Exception | StackOverflowError e) {
                 // 入れ子の深い SQL では、構文解析の再帰が深くなりすぎることがある
@@ -108,7 +111,7 @@ public final class SqlAnalyzer {
         if (parsed > 0) {
             tables.keySet().removeIf(SqlAnalyzer::isDummyTable);
             return new SqlAnalysis(true, false, failed > 0 ? firstError : "", parsed + failed, failed,
-                    orderByAppearance(tables, fallback), columns);
+                    orderByAppearance(tables, fallback), columns, List.copyOf(routines));
         }
         Map<String, Set<Op>> guessed = new LinkedHashMap<>();
         // INSERT INTO a、UPDATE a、DELETE FROM a、MERGE INTO a のように、名前の直前の語で書き込みを推定する。
@@ -161,6 +164,11 @@ public final class SqlAnalyzer {
     private static final Pattern UNSUPPORTED_CLAUSES = Pattern.compile(
             "(?i)\\bOUTPUT\\s+(?:INSERTED|DELETED)\\b.*?(?=\\bVALUES\\b|\\bSELECT\\b|\\bWHERE\\b|\\bFROM\\b|\\bDEFAULT\\s+VALUES\\b|$)"
                     + "|\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b", Pattern.DOTALL);
+
+    /** FROM に書く組み込みの関数のうち、ほかのテーブルを読まないもの（配列や JSON、連番を行にする） */
+    private static final Set<String> BUILT_IN_TABLE_FUNCTIONS = Set.of("unnest", "generate_series", "json_table",
+            "xmltable", "string_split", "openjson", "json_each", "jsonb_each", "json_array_elements",
+            "jsonb_array_elements", "regexp_split_to_table", "json_to_recordset", "jsonb_to_recordset");
 
     private static final Pattern JDBC_CALL = Pattern.compile(
             "(?is)\\s*\\{\\s*(?:\\?\\s*=\\s*)?call\\s+(.*?)\\s*}\\s*;?\\s*");
@@ -327,8 +335,12 @@ public final class SqlAnalyzer {
         return new Prepared(sb.toString(), map);
     }
 
-    private static void collect(Parsed parsed, Map<String, Set<Op>> tables, Map<String, Set<Clause>> columns) {
+    private static void collect(Parsed parsed, Map<String, Set<Op>> tables, Map<String, Set<Clause>> columns,
+                                Set<String> routines) {
         for (Statement st : parsed.statements()) {
+            if (st instanceof net.sf.jsqlparser.statement.execute.Execute e && e.getName() != null) {
+                routines.add(e.getName());
+            }
             Collector c = new Collector();
             Set<String> names;
             try {
@@ -340,6 +352,7 @@ public final class SqlAnalyzer {
                     names.add(t.getFullyQualifiedName());
                 }
             }
+            routines.addAll(c.functions);
             Map<String, String> aliases = new HashMap<>();
             Map<String, Integer> occurrences = new HashMap<>();
             for (Table t : c.tableRefs) {
@@ -596,6 +609,8 @@ public final class SqlAnalyzer {
         final List<Column> columnRefs = new ArrayList<>();
         /** SELECT（副問い合わせを含む）を、外側から内側の順に集める。 */
         final List<Select> selects = new ArrayList<>();
+        /** FROM と JOIN に書いた関数（TABLE(f(?))、FROM f(?)）の名前。ほかのテーブルを読まない組み込みの関数は除く */
+        final List<String> functions = new ArrayList<>();
         /** EXISTS (SELECT * ...) の SELECT。この * は列を読まない */
         final Set<Select> existsSelects = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 
@@ -638,6 +653,22 @@ public final class SqlAnalyzer {
         public <S> Void visit(Table table, S context) {
             tableRefs.add(table);
             return super.visit(table, context);
+        }
+
+        @Override
+        public <S> Void visit(net.sf.jsqlparser.statement.select.TableFunction function, S context) {
+            net.sf.jsqlparser.expression.Function f = function.getFunction();
+            // Oracle の TABLE(f(?)) は、中の関数の名前にする
+            if (f != null && "TABLE".equalsIgnoreCase(f.getName()) && f.getParameters() != null
+                    && f.getParameters().size() == 1
+                    && f.getParameters().get(0) instanceof net.sf.jsqlparser.expression.Function inner) {
+                f = inner;
+            }
+            if (f != null && f.getName() != null && !BUILT_IN_TABLE_FUNCTIONS.contains(
+                    f.getName().toLowerCase(Locale.ROOT))) {
+                functions.add(f.getName());
+            }
+            return super.visit(function, context);
         }
 
         @Override

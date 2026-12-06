@@ -16,6 +16,8 @@ import java.util.Set;
  * @param failed    解析できなかった SQL の数
  * @param tables    テーブル名と、その文がテーブルに対して行う操作
  * @param columns   参照する列と、列を書いた句。列は「テーブル.列」の形で、テーブルが決まらない列は「?.列」
+ * @param routines  呼んでいるストアドプロシージャ（CALL p(?)、EXEC p ?）と、FROM や JOIN に書いた関数
+ *                  （TABLE(f(?))、FROM f(?)）の名前。その中で使うテーブルは分からない
  */
 public record SqlAnalysis(
         boolean parsed,
@@ -24,7 +26,13 @@ public record SqlAnalysis(
         int variants,
         int failed,
         Map<String, Set<Op>> tables,
-        Map<String, Set<Clause>> columns) {
+        Map<String, Set<Clause>> columns,
+        List<String> routines) {
+
+    public SqlAnalysis(boolean parsed, boolean heuristic, String error, int variants, int failed,
+                       Map<String, Set<Op>> tables, Map<String, Set<Clause>> columns) {
+        this(parsed, heuristic, error, variants, failed, tables, columns, List.of());
+    }
 
     /** テーブルに対する操作。 */
     public enum Op {

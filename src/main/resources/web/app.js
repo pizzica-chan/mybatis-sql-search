@@ -4084,7 +4084,8 @@ const CALLERS_NONE_NOTE = '見つからなくても、使われていないと�
 
 /**
  * 結果に入っていないかもしれないものの知らせ。gaps はサーバーが検索ごとに返すもので、ライブラリが作る文（libraries）と、
- * SQL の見つからない mapper の呼び出しの数（unresolvedCalls）。テーブルを推定できるものは検索のテーブルの条件と
+ * SQL の見つからない mapper の呼び出しの数（unresolvedCalls）と、ストアドプロシージャか関数を呼ぶ文の数（routines と、
+ * そのうちテーブルと列の条件で外れた routinesOutside）。テーブルを推定できるものは検索のテーブルの条件と
  * 一致するときだけ入っている
  */
 function gapText(view, gaps) {
@@ -4102,6 +4103,15 @@ function gapText(view, gaps) {
   if (g.unresolvedCalls) {
     parts.push(`SQL の見つからない mapper の呼び出しが ${g.unresolvedCalls} か所あります（ライブラリが作る文など）。`
       + (view === 'list' ? '' : `その呼び出し${what}は、ここに入っていません。`));
+  }
+  // CRUD 表と列の使われ方の表には、一致した文の中のプロシージャで使うテーブルが入っていない。
+  // SQL の一覧と影響範囲には、テーブルと列の条件で外れた文そのものが入っていない
+  if ((view === 'tables' || view === 'columns') && g.routines) {
+    parts.push(`ストアドプロシージャか関数を呼ぶ文が ${g.routines} 件あります。`
+      + `その中で使う${view === 'columns' ? '列' : 'テーブル'}は、ここに入っていません。`);
+  } else if ((view === 'list' || view === 'impact') && g.routinesOutside) {
+    parts.push(`ストアドプロシージャか関数を呼ぶ文 ${g.routinesOutside} 件は、その中で使うテーブルが分からないので、`
+      + `テーブルと列の条件に一致しません。${view === 'impact' ? 'その文の経路は、ここに入っていません。' : ''}`);
   }
   if (view === 'columns' && s.exampleClasses) {
     parts.push('MyBatis Generator の Example で組み立てる条件の列は、数えていません。');

@@ -58,7 +58,9 @@ import mybatissqlsearch.model.SqlVariable.Kind;
  * 文の SQL に残った ${名前} を、mapper のメソッドの引数に結び付け、呼び出し元が渡している値をソースから読む。
  *
  * <p>値を決めるのは、文字列や数のリテラル、final のフィールドの定数（ほかのクラスと static import を含む）、
- * enum の定数、それらを + でつないだ式、条件演算子（両方の値を候補にする）、1 回だけ値を入れるローカル変数。
+ * enum の定数と、その final のフィールド（Sort.NAME.column、それを返すだけのメソッド Sort.NAME.getColumn()。
+ * enum の型の変数なら、すべての定数の値を候補にする）、
+ * それらを + でつないだ式、条件演算子（両方の値を候補にする）、1 回だけ値を入れるローカル変数。
  * 推測はしない。メソッドの戻り値、final でないフィールド、オブジェクトや Map の中の値、
  * 代入し直すローカル変数は「値が決まらない」とする。呼び出し元のメソッドの引数をそのまま渡しているときは、
  * その引数の名前を返す。
@@ -1258,6 +1260,10 @@ public final class VariableTracer {
                 return v.get();
             }
         }
+        Optional<EnumRef> en = enumRef(f.getScope());
+        if (en.isPresent()) {
+            return enumFieldValue(en.get(), name);
+        }
         return Val.unknown("オブジェクトのフィールド " + f + " の値はたどっていません。");
     }
 
@@ -1354,6 +1360,12 @@ public final class VariableTracer {
                 });
             }
             return new Val(Kind.CONSTANT, values, "", true, "", 0).withOrigin(v.originPath(), v.originLine());
+        }
+        if (noArgs) {
+            Optional<EnumRef> en = enumRef(scope);
+            if (en.isPresent()) {
+                return enumGetterValue(en.get(), name);
+            }
         }
         return Val.unknown("メソッド " + name + " の戻り値はたどっていません。");
     }
@@ -1460,12 +1472,18 @@ public final class VariableTracer {
 
     /** kind のような変数の型が読み込んだソースの enum なら、その定数の名前。そうでなければ空 */
     private List<String> enumConstantsOfVariable(Expression scope) {
+        return enumOfVariable(scope).map(en -> en.getEntries().stream().map(c -> c.getNameAsString()).toList())
+                .orElse(List.of());
+    }
+
+    /** kind のような変数の型が、読み込んだソースの enum なら、その enum */
+    private Optional<EnumDeclaration> enumOfVariable(Expression scope) {
         if (!(scope instanceof NameExpr n)) {
-            return List.of();
+            return Optional.empty();
         }
         String type = new Declarations().declaredType(n, n.getNameAsString(), false);
         if (type == null || type.isEmpty() || type.equals(Declarations.VAR_UNKNOWN)) {
-            return List.of();
+            return Optional.empty();
         }
         CompilationUnit unit = n.findCompilationUnit().orElse(null);
         TypeDeclaration<?> at = n.findAncestor(TypeDeclaration.class).map(t -> (TypeDeclaration<?>) t).orElse(null);
@@ -1476,9 +1494,9 @@ public final class VariableTracer {
                     .findFirst().map(e -> location(e));
         }
         if (loc.isEmpty() || !(loc.get().type() instanceof EnumDeclaration en)) {
-            return List.of();
+            return Optional.empty();
         }
-        return en.getEntries().stream().map(c -> c.getNameAsString()).toList();
+        return Optional.of(en);
     }
 
     /** Status.ACTIVE のような enum の定数なら、その名前 */
@@ -1499,6 +1517,61 @@ public final class VariableTracer {
             return Optional.of(name);
         }
         return Optional.empty();
+    }
+
+    // ---------------------------------------------------------------- enum の定数のフィールド
+
+    /** enum と、値を読む定数。定数を書いた式なら 1 つ、enum の型の変数ならすべての定数 */
+    private record EnumRef(EnumDeclaration type, List<EnumConstantDeclaration> constants) {
+    }
+
+    /** Sort.NAME のような enum の定数か、sort のような enum の型の変数なら、その enum と定数 */
+    private Optional<EnumRef> enumRef(Expression scope) {
+        Optional<String> constant = enumConstant(scope);
+        if (constant.isPresent()) {
+            Optional<JavaSources.TypeLocation> type = scope instanceof FieldAccessExpr f ? typeOfScope(f.getScope())
+                    : scope.findAncestor(EnumDeclaration.class).map(t -> location(t));
+            if (type.isPresent() && type.get().type() instanceof EnumDeclaration en) {
+                return Optional.of(new EnumRef(en, en.getEntries().stream()
+                        .filter(c -> c.getNameAsString().equals(constant.get())).toList()));
+            }
+            return Optional.empty();
+        }
+        return enumOfVariable(scope).map(en -> new EnumRef(en, en.getEntries()));
+    }
+
+    /** Sort.NAME.getColumn() のような、enum のフィールドを返すだけのメソッドの値 */
+    private Val enumGetterValue(EnumRef ref, String method) {
+        String field = EnumFields.getterField(ref.type(), ref.constants(), method);
+        return field == null ? Val.unknown("メソッド " + method + " の戻り値はたどっていません。")
+                : enumFieldValue(ref, field);
+    }
+
+    /** enum の final のフィールドの値。定数が 2 つ以上なら、すべての定数の値を候補にする */
+    private Val enumFieldValue(EnumRef ref, String field) {
+        Set<String> values = new LinkedHashSet<>();
+        boolean text = false;
+        Val single = null;
+        for (EnumConstantDeclaration c : ref.constants()) {
+            EnumFields.Found found = EnumFields.value(ref.type(), c, field);
+            if (found.expr() == null) {
+                return Val.unknown(found.reason());
+            }
+            Expression e = found.expr();
+            Val v = guarded(e, () -> eval(e)).withOrigin(pathOf(e), lineOf(e));
+            if (v.kind() != Kind.CONSTANT) {
+                return v.kind() == Kind.PARAMETER
+                        ? Val.unknown("enum " + ref.type().getNameAsString() + " のフィールド " + field + " の値が決まりません。")
+                        : v;
+            }
+            values.addAll(v.values());
+            text |= v.text();
+            single = v;
+        }
+        if (ref.constants().size() == 1 && single != null) {
+            return single;
+        }
+        return new Val(Kind.CONSTANT, List.copyOf(values), "", text, "", 0);
     }
 
     // ---------------------------------------------------------------- フィールド

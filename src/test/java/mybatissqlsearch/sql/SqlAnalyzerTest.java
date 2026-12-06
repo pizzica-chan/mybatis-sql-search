@@ -17,6 +17,27 @@ class SqlAnalyzerTest {
     }
 
     @Test
+    void storedProceduresAndTableFunctionsAreRecorded() {
+        assertEquals(List.of("refresh_stats"), analyze("CALL refresh_stats(#{id})", "UPDATE").routines());
+        assertEquals(List.of("dbo.refresh_stats"), analyze("EXEC dbo.refresh_stats #{id}", "UPDATE").routines());
+        assertEquals(List.of("pkg.refresh_stats"), analyze("{call pkg.refresh_stats(#{id})}", "UPDATE").routines());
+        assertEquals(List.of("get_rows"), analyze("SELECT * FROM TABLE(get_rows(#{id}))", "SELECT").routines());
+        SqlAnalysis join = analyze("SELECT u.name FROM users u JOIN get_rows(#{id}) r ON r.user_id = u.id", "SELECT");
+        assertEquals(List.of("get_rows"), join.routines());
+        // 関数のほかに書いたテーブルは、これまでどおり読む
+        assertEquals("users(R)", join.tablesLabel());
+    }
+
+    @Test
+    void builtInTableFunctionsAndScalarFunctionsAreNotRoutines() {
+        assertEquals(List.of(), analyze("SELECT x FROM unnest(#{ids}) AS t(x)", "SELECT").routines());
+        assertEquals(List.of(), analyze("SELECT n FROM generate_series(1, 10) AS n", "SELECT").routines());
+        // SELECT 句や WHERE 句の関数は、テーブルの代わりにはならない
+        assertEquals(List.of(), analyze("SELECT upper(name) FROM users WHERE f(id) = 1", "SELECT").routines());
+        assertEquals(List.of(), analyze("SELECT seq.nextval FROM dual", "SELECT").routines());
+    }
+
+    @Test
     void joinsAndSubqueriesAreRead() {
         SqlAnalysis a = analyze("SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id "
                 + "WHERE o.id IN (SELECT order_id FROM order_items WHERE qty > #{qty})", "SELECT");

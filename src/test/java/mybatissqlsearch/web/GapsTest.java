@@ -34,20 +34,24 @@ class GapsTest {
     @Test
     void searchWithoutTablesCountsEverything() {
         // UserMapper 4、OrderMapper 1、CountMapper 1、ItemMapper 1、文字列の id 2
-        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 9),
+        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 9,
+                "routines", 0, "routinesOutside", 0),
                 gaps("email"));
     }
 
     @Test
     void tableConditionKeepsOnlyMatchingLibraryStatements() {
         // OrderMapper（t_order_line）の 1 か所を除く
-        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 8),
+        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 8,
+                "routines", 0, "routinesOutside", 0),
                 gaps("update:users"));
         // UserMapper（users）の 4 か所を除く。列の条件のテーブルでも決める
-        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 5),
+        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL", "MyBatis-Plus"), "unresolvedCalls", 5,
+                "routines", 0, "routinesOutside", 0),
                 gaps("where:t_order_line.id"));
         // MyBatis-Plus の文はどれも一致しない
-        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL"), "unresolvedCalls", 4), gaps("table:items"));
+        assertEquals(Map.of("libraries", List.of("MyBatis Dynamic SQL"), "unresolvedCalls", 4,
+                "routines", 0, "routinesOutside", 0), gaps("table:items"));
         // テーブルを付けない列の条件と、除く条件では決めない
         assertEquals(9, gaps("where:id -table:users").get("unresolvedCalls"));
     }
@@ -58,12 +62,15 @@ class GapsTest {
         LoadResult r = MapperScanner.load(root, null, false);
         // UserMapper.selectById（app.users）、UserMapper.findWithOrders（mapper に書いたメソッド）、
         // ItemMapper.selectList（s1.item と、Wrapper の SQL の orders など）、OrderMapper.selectJoinList（mybatis-plus-join）
-        assertEquals(Map.of("libraries", List.of("MyBatis-Plus", "MyBatis-Plus-Join"), "unresolvedCalls", 4),
+        assertEquals(Map.of("libraries", List.of("MyBatis-Plus", "MyBatis-Plus-Join"), "unresolvedCalls", 4,
+                "routines", 0, "routinesOutside", 0),
                 WebServer.gaps(r, WebServer.query(Map.of("q", "table:orders"))));
-        assertEquals(Map.of("libraries", List.of("MyBatis-Plus", "MyBatis-Plus-Join"), "unresolvedCalls", 3),
+        assertEquals(Map.of("libraries", List.of("MyBatis-Plus", "MyBatis-Plus-Join"), "unresolvedCalls", 3,
+                "routines", 0, "routinesOutside", 0),
                 WebServer.gaps(r, WebServer.query(Map.of("q", "table:users"))));
         // テーブルの分からない findWithOrders と selectJoinList だけを数える
-        assertEquals(Map.of("libraries", List.of("MyBatis-Plus-Join"), "unresolvedCalls", 2),
+        assertEquals(Map.of("libraries", List.of("MyBatis-Plus-Join"), "unresolvedCalls", 2,
+                "routines", 0, "routinesOutside", 0),
                 WebServer.gaps(r, WebServer.query(Map.of("q", "table:customers"))));
     }
 }
