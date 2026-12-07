@@ -2578,7 +2578,7 @@ function flowChip({ name, where, entry, via, note, alternatives, loop, tip, oncl
 function flowCard(node, level) {
   const m = node.method;
   const link = level > 0 ? el('div', { class: 'flow-link' },
-    el('span', { text: '↑ この段のメソッドが、上の段のメソッドを呼んでいる' }),
+    el('span', { text: '↑ 上の段を呼んでいる' }),
     impactMultiBadge(node.alternatives || 0)) : null;
   const head = el('div', { class: 'flow-card-head' },
     el('span', { class: 'flow-step', text: String(level + 1) }),
@@ -2608,38 +2608,53 @@ function flowCode(node) {
   const at = node.line - node.start;
   const ranges = [];
   const seen = new Set();
-  // i 行目（0 から数える）で呼んでいる name に色を付ける
-  const markName = (i, name) => {
+  // i 行目（0 から数える）で呼んでいる name に色を付ける。all なら、行の中のすべての name に付ける
+  const markName = (i, name, all) => {
     if (!name || i < 0 || i >= starts.length) return;
     const s = starts[i];
     const e = i + 1 < starts.length ? starts[i + 1] - 1 : text.length;
-    const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'u');
-    const hit = text.slice(s, e).match(re);
-    if (hit && !seen.has(s + hit.index)) {
-      seen.add(s + hit.index);
-      ranges.push([s + hit.index, s + hit.index + name.length]);
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'gu');
+    for (const hit of text.slice(s, e).matchAll(re)) {
+      if (!seen.has(s + hit.index)) {
+        seen.add(s + hit.index);
+        ranges.push([s + hit.index, s + hit.index + name.length]);
+      }
+      if (!all) break;
     }
   };
-  markName(at, node.callee);
-  const statementCalls = [];
+  markName(at, node.callee, false);
+  // 文を直接呼んでいる行（0 から数える）と、その行の説明。resultMap のネストした select で動く文では、コードが呼ぶのは via の文
+  const statementCalls = new Map();
+  // 長いメソッドで、表示していない所にある呼び出しの行
+  const hidden = new Set();
+  const statement = ui.flow ? shortStatementId(ui.flow.statement) : '';
   for (const st of ui.flow ? ui.flow.starts : []) {
+    if (st.path !== node.path) continue;
     const i = st.line - node.start;
-    if (st.path !== node.path || i < 0 || i >= starts.length) continue;
-    statementCalls.push(i);
-    markName(i, st.callee);
+    if (i < 0 || i >= starts.length) {
+      if (node.method && st.line >= node.method.line && st.line <= node.method.endLine) hidden.add(st.line);
+      continue;
+    }
+    const tip = st.via
+      ? `この行で ${shortStatementId(st.via)} を呼んでいます。resultMap のネストした select で ${statement} も実行します。`
+      : `この行で ${statement} を呼んでいます。`;
+    if (!statementCalls.has(i)) statementCalls.set(i, new Set());
+    statementCalls.get(i).add(tip);
+    markName(i, st.callee, true);
   }
   ranges.sort((a, b) => a[0] - b[0]);
   const box = el('div', { class: 'code flow-code' + ($('opt-wrap').checked ? ' wrap' : '') });
   box.append(buildCodeLines(text, tokenizeJava(text), ranges, node.start));
   const lines = box.querySelectorAll('.line');
-  for (const i of statementCalls) {
+  for (const [i, tips] of statementCalls) {
     lines[i].classList.add('stmt-call');
-    lines[i].setAttribute('data-tip', `この行で ${shortStatementId(ui.flow.statement)} を呼んでいます。`);
+    lines[i].setAttribute('data-tip', [...tips].join('\n'));
   }
   const target = lines[at];
   if (target) target.classList.add('target');
   if (node.clipped) {
-    box.prepend(el('div', { class: 'flow-clip', text: `メソッドが長いので、呼び出しの行の前後 ${node.text.split('\n').length} 行だけを表示しています。` }));
+    const outside = hidden.size ? `表示していない所にも ${statement} を呼んでいる行が ${hidden.size} 行あります。` : '';
+    box.prepend(el('div', { class: 'flow-clip', text: `メソッドが長いので、呼び出しの行の前後 ${node.text.split('\n').length} 行だけを表示しています。${outside}` }));
   }
   return box;
 }
@@ -2654,7 +2669,7 @@ function flowCallers(node, level) {
     return el('div', { class: 'flow-end' },
       el('span', {
         class: 'muted',
-        text: m.entry ? `呼び出し元はありません。このメソッドは、${withParticle(m.entry.kindLabel, 'の')}入口です。`
+        text: m.entry ? `呼び出し元のない ${withParticle(m.entry.kindLabel, 'の')}入口です。`
           : '呼び出し元が見つかりません。',
       }),
       m.entry ? null : impactPrivateBadge(m));
