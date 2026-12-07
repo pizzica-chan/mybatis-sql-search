@@ -212,6 +212,7 @@ kbd {
 .t-UPDATE { --type-color: var(--t-update); }
 .t-DELETE { --type-color: var(--t-delete); }
 .search-error { margin-top: 6px; color: var(--danger); font-size: 13px; }
+.search-hint { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; color: var(--muted); font-size: 13px; }
 
 /* 本体 */
 .main { display: flex; min-height: 0; min-width: 0; }
@@ -478,8 +479,6 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--muted); font-size: 12px; margin-top: 4px; }
 .analysis { margin-top: 6px; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
 .parse::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
-.parse.ok { color: var(--muted); }
-.parse.ok::before { color: var(--t-insert); }
 .parse.warn, .parse.ng { color: var(--warn); }
 .tchips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .tchips .label { color: var(--muted); margin-right: 2px; }

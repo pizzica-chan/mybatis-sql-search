@@ -345,6 +345,7 @@ async function runSearch() {
     $('crud').hidden = true;
     $('colview').hidden = true;
     $('impact').hidden = true;
+    $('search-hint').hidden = true;
     $('results-empty').replaceChildren(el('div', { text: '検索の条件を直すと、結果を表示します。' }));
     $('results-empty').hidden = false;
     $('result-summary').textContent = '';
@@ -362,10 +363,48 @@ async function runSearch() {
   }
   ui.searchQ = q;
   renderResults(r);
+  renderTableHint(q);
   loadFiles();
   if (ui.listView === 'tables') loadTables();
   if (ui.listView === 'columns') loadColumns();
   if (ui.listView === 'impact') loadImpact();
+}
+
+/**
+ * 検索語がテーブルの名前と同じで、ほかのテーブルの名前にも含まれる（sys_user と sys_user_role）ときに、
+ * table: の条件でそのテーブルだけに絞り込めることを、検索欄の下に出す。検索語は名前の一部にも一致するので、
+ * 似た名前のテーブルを使う文も一覧に入る
+ */
+async function renderTableHint(q) {
+  const box = $('search-hint');
+  box.hidden = true;
+  if (currentMode() === 'regex' || $('opt-word').checked) return;
+  await ensureSchema();
+  if (!ui.schema || q !== ui.searchQ) return;
+  const names = ui.schema.tables.map((t) => t.name);
+  const lower = names.map((n) => n.toLowerCase());
+  for (const term of splitTerms(q.trim())) {
+    // 条件、語句、除く語は見ない
+    if (/[:"]/.test(term) || term.startsWith('-')) continue;
+    const word = term.toLowerCase();
+    const i = lower.indexOf(word);
+    if (i < 0) continue;
+    const others = names.filter((n, j) => j !== i && lower[j].includes(word));
+    if (!others.length) continue;
+    const name = names[i];
+    const examples = others.slice(0, 2).join('、') + (others.length > 2 ? ' など' : '');
+    box.replaceChildren(
+      el('span', { text: `${examples}を使う文も一致しています。` }),
+      el('button', {
+        type: 'button', class: 'linkish', text: `${name} を使う文だけにする（table:${name}）`,
+        onclick: () => {
+          $('q').value = splitTerms($('q').value.trim()).filter((t) => t !== term).join(' ');
+          addFilter('table', name);
+        },
+      }));
+    box.hidden = false;
+    return;
+  }
 }
 
 // ---------------------------------------------------------------- テーブル（CRUD）の表
@@ -1725,6 +1764,7 @@ async function traceUp(li, s, chain, btn) {
 }
 
 function renderEmpty() {
+  $('search-hint').hidden = true;
   $('results').replaceChildren();
   $('results').hidden = true;
   $('results-gap').hidden = true;
@@ -1851,27 +1891,25 @@ function showDetail(d) {
   renderCode(true);
 }
 
-/** 構文解析の結果（解析できたか、テーブルと操作、列）と、展開での注意を表示する */
+/** 構文解析の結果（解析できなかったときだけ、その理由。テーブルと操作、列）と、展開での注意を表示する */
 function renderAnalysis(d) {
   const a = d.analysis;
   const box = $('d-analysis');
-  let status;
-  if (a.parsed && !a.failed) {
-    status = el('div', { class: 'parse ok' }, a.variants > 1
-      ? `構文解析: OK（choose の分岐ごとに ${a.variants} 通りの SQL を解析）` : '構文解析: OK');
-  } else if (a.parsed) {
+  // 解析できたときは書かない（解析できなかった文で目に付くように）
+  let status = null;
+  if (a.parsed && a.failed) {
     status = el('div', { class: 'parse warn' },
       `構文解析: ${a.variants} 通りの SQL のうち ${a.failed} 通りは解析できませんでした（${a.error}）`);
-  } else if (a.heuristic) {
+  } else if (!a.parsed && a.heuristic) {
     status = el('div', { class: 'parse ng' },
       `構文解析できませんでした（${a.error}）。テーブルは FROM などの直後の名前から推定しています。`);
-  } else {
+  } else if (!a.parsed) {
     status = el('div', { class: 'parse ng' }, a.error);
   }
   const tables = el('div', { class: 'tchips' }, el('span', { class: 'label', text: 'テーブル' }));
   if (a.tables.length) a.tables.forEach((t) => tables.append(tableChip(t, true)));
   else tables.append(el('span', { class: 'muted', text: 'なし' }));
-  const parts = [status, tables];
+  const parts = status ? [status, tables] : [tables];
   if (a.columns.length) {
     parts.push(el('details', { class: 'cols' },
       el('summary', { text: `参照する列（${a.columns.length}）` }),
@@ -4270,10 +4308,10 @@ async function revealFile() {
 
 // 一覧の上に出す、その一覧で何が分かり、どこを押せば何ができるかの案内
 const LIST_GUIDE = {
-  statements: '検索に一致した文です。クリックすると、詳細の欄にその SQL を表示します。ダブルクリックか Enter でファイルを開きます。行やテーブルの札を右クリックすると、絞り込みなどのメニューを出します。',
-  tables: 'テーブルごとに、読み書きする文の数です。数を押すとその操作をする文に、テーブル名を押すとそのテーブルを使う文に絞り込みます。右クリックで、そのテーブルの列の使われ方の表に移れます。',
-  columns: '列ごとに、どの句でその列を使う文が何件あるかです。数を押すとその句でその列を使う文に、列名を押すとその列を使う文に絞り込みます。テーブルの入力欄に名前を入れると、そのテーブルの列だけを並べます。',
-  impact: '検索に一致した文を呼び出すメソッドを、API や定期実行などの入口までさかのぼります。メソッドを押すと「ソース」のタブにそのメソッドを、文を押すと「SQL」のタブにその文を表示します。経路の「コードを読む」を押すと、「呼び出しの流れ」のタブに経路のメソッドのコードを並べます。',
+  statements: '押すと SQL を表示し、ダブルクリックか Enter でファイルを開きます。右クリックで、絞り込みなどを選べます。',
+  tables: 'テーブルごとの、読み書きする文の数です。数かテーブル名を押すと、その文に絞り込みます。',
+  columns: '列を書いた句ごとの、文の数です。数か列名を押すと、その文に絞り込みます。',
+  impact: '一致した文から、呼び出し元を API などの入口までさかのぼります。「コードを読む」で、経路のコードを「呼び出しの流れ」のタブに並べます。',
 };
 
 const EXPORT_TITLE = {
