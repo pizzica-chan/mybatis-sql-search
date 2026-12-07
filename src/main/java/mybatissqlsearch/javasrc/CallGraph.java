@@ -1080,6 +1080,14 @@ public final class CallGraph {
         }
         if (name != null) {
             Declarations.Found found = declarations.find(at, name, false);
+            if (found != null && !found.field() && found.type().equals(Declarations.VAR_UNKNOWN)) {
+                // var t = Top.of(); の t は初期値の式の型
+                Expression init = declarations.varInitializer(at, name);
+                Recv initialized = init == null ? null : receiver(init, init, declarations);
+                if (initialized != null) {
+                    return initialized;
+                }
+            }
             if (found != null) {
                 String declared = methodTypeVarBound(at, found.type());
                 String field = found.field() ? name : null;

@@ -769,6 +769,9 @@ public final class CallerFinder {
             return false;
         }
         String declared = declarations.declaredType(call, name, false);
+        if (VAR_UNKNOWN.equals(declared) && scope instanceof NameExpr) {
+            declared = varType(name, call);
+        }
         if (declared == null || declared.isEmpty() || declared.equals(VAR_UNKNOWN)) {
             return false;
         }
@@ -931,6 +934,9 @@ public final class CallerFinder {
             return null;
         }
         String declared = declarations.declaredType(call, name, false);
+        if (VAR_UNKNOWN.equals(declared) && scope instanceof NameExpr) {
+            declared = varType(name, call);
+        }
         String type = declared == null || declared.isEmpty() || declared.equals(VAR_UNKNOWN)
                 // 親クラスで宣言したフィールドは見えないので、orderDao のような名前から型を推定する
                 ? Character.toUpperCase(name.charAt(0)) + name.substring(1) : declared;
@@ -1646,6 +1652,10 @@ public final class CallerFinder {
                 if (declared != null && !declared.equals(VAR_UNKNOWN)) {
                     return declared;
                 }
+                String initialized = VAR_UNKNOWN.equals(declared) ? varType(name, at) : null;
+                if (initialized != null) {
+                    return initialized;
+                }
                 if (declared == null && namespacesBySimple.containsKey(name)) {
                     return name;
                 }
@@ -1657,6 +1667,10 @@ public final class CallerFinder {
             String declared = declarations.declaredType(at, n.getNameAsString(), false);
             if (declared != null && !declared.equals(VAR_UNKNOWN)) {
                 return declared;
+            }
+            String initialized = VAR_UNKNOWN.equals(declared) ? varType(n.getNameAsString(), at) : null;
+            if (initialized != null) {
+                return initialized;
             }
             // 親クラスで宣言したフィールドは見えないので、userMapper のような名前から型を推定する
             return guessFromName(n.getNameAsString());
@@ -1694,6 +1708,13 @@ public final class CallerFinder {
             return returned != null ? returned : element;
         }
         return value;
+    }
+
+    /** var m = holder.mapper(); の m のような、型を書かずに宣言した変数の初期値の式の型。分からなければ null */
+    private String varType(String name, Node at) {
+        Expression init = declarations.varInitializer(at, name);
+        String type = init == null ? null : typeOf(init, init);
+        return type == null || type.isEmpty() || type.equals(VAR_UNKNOWN) ? null : type;
     }
 
     /**

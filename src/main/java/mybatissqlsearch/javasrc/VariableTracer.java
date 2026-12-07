@@ -1482,8 +1482,15 @@ public final class VariableTracer {
         if (!(scope instanceof NameExpr n)) {
             return Optional.empty();
         }
-        String type = new Declarations().declaredType(n, n.getNameAsString(), false);
-        if (type == null || type.isEmpty() || type.equals(Declarations.VAR_UNKNOWN)) {
+        Declarations declarations = new Declarations();
+        String type = declarations.declaredType(n, n.getNameAsString(), false);
+        if (Declarations.VAR_UNKNOWN.equals(type)) {
+            // var sort = Sort.NAME; の sort は初期値の式の enum の型にする。あとで別の定数を入れることもあるので、
+            // 型を書いた変数と同じく、すべての定数を読む
+            Expression init = declarations.varInitializer(n, n.getNameAsString());
+            return init == null ? Optional.empty() : enumRef(init).map(EnumRef::type);
+        }
+        if (type == null || type.isEmpty()) {
             return Optional.empty();
         }
         CompilationUnit unit = n.findCompilationUnit().orElse(null);

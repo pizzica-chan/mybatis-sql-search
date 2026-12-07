@@ -228,6 +228,21 @@ final class ExprEvaluator {
      * scope が enum の定数でないときと、値を書いた式が見つからないときは空
      */
     private Optional<String> enumMemberValue(Expression scope, String member, boolean method, Ctx ctx) {
+        if (scope instanceof NameExpr n && ctx.method() != null) {
+            // Sort sort = Sort.NAME; sort.column のような、enum の定数を入れたローカル変数（var も同じ）。
+            // 値を 1 つに決めるので、あとで別の値を入れる変数は読まない
+            Optional<VariableDeclarator> local = findLocal(n.getNameAsString(), ctx.method());
+            if (local.isEmpty() || local.get().getInitializer().isEmpty()
+                    || !ctx.method().findAll(Node.class, x -> isMutationOf(x, n.getNameAsString())).isEmpty()
+                    || !visiting.add(local.get())) {
+                return Optional.empty();
+            }
+            try {
+                return enumMemberValue(local.get().getInitializer().get(), member, method, ctx);
+            } finally {
+                visiting.remove(local.get());
+            }
+        }
         if (!(scope instanceof FieldAccessExpr f)) {
             return Optional.empty();
         }

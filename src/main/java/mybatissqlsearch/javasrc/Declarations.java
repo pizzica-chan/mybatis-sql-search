@@ -1,5 +1,6 @@
 package mybatissqlsearch.javasrc;
 
+import com.github.javaparser.Position;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
@@ -22,6 +23,7 @@ import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithParameters;
 import com.github.javaparser.ast.stmt.CatchClause;
+import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.ForEachStmt;
 import com.github.javaparser.ast.type.ArrayType;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
@@ -344,6 +346,42 @@ final class Declarations {
                 f = find(v, fa.getNameAsString(), true);
             }
             return f == null || f.type().isEmpty() || f.type().equals(VAR_UNKNOWN) ? null : f.type();
+        }
+        return null;
+    }
+
+    /**
+     * 型を書かずに宣言した var の変数の初期値の式（var m = holder.mapper(); の holder.mapper()）。メソッドの戻り値のように、
+     * このクラスでは型の決まらない初期値を、呼び出し元の検索、呼び出しの木、${...} の値の読み方が、それぞれの式の
+     * 型の決め方で読むために使う。at を含むブロックで at より前に書いた宣言を探す。拡張 for 文（for (var m : mappers)）
+     * の変数と、初期値の無いものは null
+     */
+    Expression varInitializer(Node at, String name) {
+        Position here = at.getBegin().orElse(null);
+        if (here == null) {
+            return null;
+        }
+        for (Node n = at.getParentNode().orElse(null); n != null && !(n instanceof TypeDeclaration<?>);
+             n = n.getParentNode().orElse(null)) {
+            if (!(n instanceof CallableDeclaration || n instanceof LambdaExpr || n instanceof InitializerDeclaration)) {
+                continue;
+            }
+            for (VariableDeclarator v : n.findAll(VariableDeclarator.class)) {
+                if (!v.getNameAsString().equals(name) || !v.getType().isVarType() || v.getInitializer().isEmpty()
+                        || !(v.getParentNode().orElse(null) instanceof VariableDeclarationExpr d)
+                        || d.getParentNode().orElse(null) instanceof ForEachStmt
+                        // 初期値の中の at（var t = t.next(); の t）からは、その宣言を読まない。こうすると、たどる初期値は
+                        // ファイルの前のほうへ移っていくだけになり、たどる処理は終わる
+                        || v.isAncestorOf(at) || !v.getBegin().map(p -> p.isBefore(here)).orElse(false)) {
+                    continue;
+                }
+                // 宣言を書いた文を含むブロック（for 文の初期化と try の資源はその文）の中だけで使える
+                Node statement = d.getParentNode().orElse(null);
+                Node scope = statement instanceof ExpressionStmt ? statement.getParentNode().orElse(null) : statement;
+                if (scope != null && scope.isAncestorOf(at)) {
+                    return v.getInitializer().get();
+                }
+            }
         }
         return null;
     }
