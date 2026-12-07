@@ -258,7 +258,9 @@ final class Declarations {
                     for (int i = 0; i < p.getParameters().size(); i++) {
                         Parameter param = p.getParameter(i);
                         if (param.getNameAsString().equals(name)) {
-                            if (n instanceof LambdaExpr lambda && param.getType() instanceof UnknownType) {
+                            // 型を書かないラムダの引数（m -> と (var m) ->）は、ラムダを渡した所から型を決める
+                            if (n instanceof LambdaExpr lambda
+                                    && (param.getType() instanceof UnknownType || param.getType().isVarType())) {
                                 Type t = lambdaParameterType(lambda, i);
                                 return new Found(t == null ? UNKNOWN : typeName(t), false);
                             }
@@ -615,7 +617,8 @@ final class Declarations {
                 if (n instanceof NodeWithParameters<?> p) {
                     for (Parameter param : p.getParameters()) {
                         if (param.getNameAsString().equals(name)) {
-                            return param.getType() instanceof UnknownType ? null : param.getType();
+                            return param.getType() instanceof UnknownType || param.getType().isVarType()
+                                    ? null : param.getType();
                         }
                     }
                 }

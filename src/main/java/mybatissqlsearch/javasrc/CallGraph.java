@@ -1085,7 +1085,7 @@ public final class CallGraph {
                 Expression init = declarations.varInitializer(at, name);
                 Recv initialized = init == null ? null : receiver(init, init, declarations);
                 if (initialized != null) {
-                    return initialized;
+                    return new Recv(Receiver.FIELD, name, name, initialized, 0);
                 }
             }
             if (found != null) {
@@ -1536,6 +1536,10 @@ public final class CallGraph {
                 }
             }
             case FIELD -> {
+                if (recv.inner() != null) {
+                    // var m = holder.mapper(); の m は初期値の式の型。決まらなければ、型の分からないほかの変数と同じ方法で決める
+                    targets.addAll(targetsOf(recv.inner(), owner, ctx, depth));
+                }
                 // 親クラスのフィールドか、入れ子のクラスから使う外側のクラスのフィールド
                 for (String o = owner; o != null && targets.isEmpty(); o = enclosingType(o)) {
                     targets.addAll(fieldType(o, recv.name(), 0, o));

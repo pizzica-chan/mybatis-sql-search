@@ -92,6 +92,8 @@ class VarInitializerTest {
                         { var m = holder.mapper(); m.sorted("e"); }
                         { var m = Holder.of(); m.touch(); }
                     }
+                    public void byName() { var userMapper = java.util.Objects.requireNonNull(holder.mapper()); userMapper.sorted("f"); }
+                    public void lambdaVar(java.util.List<UserMapper> mappers) { mappers.forEach((var m) -> m.sorted("g")); }
                     UserMapper own() { return null; }
                 }
                 """);
@@ -112,9 +114,12 @@ class VarInitializerTest {
     void mapperCallsThroughVar() {
         SqlStatement s = statement("sorted");
         assertEquals(List.of("Svc.staticReturn", "Svc.fieldReturn", "Svc.chained", "Svc.ownReturn", "Svc.enumField",
-                "Svc.enumGetter", "Svc.blocks"), s.callers().stream().map(c -> c.method()).toList());
+                "Svc.enumGetter", "Svc.blocks", "Svc.byName", "Svc.lambdaVar"), s.callers().stream().map(c -> c.method()).toList());
         assertEquals(List.of("Svc.staticReturn:5", "Svc.fieldReturn:6", "Svc.chained:7", "Svc.ownReturn:8", "Svc.enumField:9",
-                "Svc.enumGetter:10", "Svc.blocks:12"), graphCallers("m.UserMapper", "sorted"));
+                "Svc.enumGetter:10", "Svc.blocks:12", "Svc.byName:15", "Svc.lambdaVar:16"), graphCallers("m.UserMapper", "sorted"));
+        // ライブラリのメソッドの戻り値のように初期値の型が決まらない var の変数（byName の userMapper）は、
+        // 型の分からないほかの変数と同じく名前から推定する。
+        // ラムダの (var m) は型を書かないラムダの引数と同じく、ラムダを渡した所から型を決める
         // ブロックごとに、そのブロックで宣言した m の型にする
         assertEquals(List.of("Svc.blocks:13"), graphCallers("m.Holder", "touch"));
     }
