@@ -142,6 +142,19 @@ function setStatus(text) {
   $('status').textContent = text;
 }
 
+/** パスの最後のフォルダの名前（C:\work\app なら app） */
+function folderName(path) {
+  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** フォルダの欄にパスを入れ、長くて欄に入らなければ、末尾のフォルダの名前が見えるように右端を表示する */
+function setFolderValue(path) {
+  const input = $('folder');
+  input.value = path;
+  input.scrollLeft = input.scrollWidth;
+}
+
 /** 文字列の一部に <mark> を付けて要素に入れる。ranges は [開始, 終了] の配列 */
 function appendHighlighted(parent, text, ranges) {
   let pos = 0;
@@ -252,10 +265,11 @@ async function waitForLoad() {
     if (!s.loading) {
       showLoading(false);
       if (s.error) {
+        setStatus('読み込めませんでした。');
         toast(s.error, true);
         return;
       }
-      $('folder').value = s.root;
+      setFolderValue(s.root);
       ui.generation = s.generation;
       ui.selectedIdx = null;
       await runSearch();
@@ -269,6 +283,7 @@ async function waitForLoad() {
 
 function showLoading(show, text) {
   $('loading').hidden = !show;
+  if (show) setStatus('読み込んでいます…');
   $('load').disabled = show;
   $('browse').disabled = show;
   if (text) $('loading-text').textContent = text;
@@ -358,7 +373,7 @@ async function runSearch() {
 function setListView(view) {
   ui.listView = view;
   localStorage.setItem('listView', view);
-  for (const b of $('list-view').querySelectorAll('button')) {
+  for (const b of $('list-view').querySelectorAll('button[data-list]')) {
     b.setAttribute('aria-selected', String(b.dataset.list === view));
   }
   const statements = view === 'statements';
@@ -1720,11 +1735,14 @@ function renderEmpty() {
     el('ol', {},
       el('li', { text: '上の欄に、mapper XML や mapper の Java のソースがあるフォルダのパスを入れるか、「参照…」で選ぶ' }),
       el('li', { text: '「読み込み」を押す。フォルダの下にある mapper XML と、アノテーションで SQL を書いた Java のソースをすべて読み込む' }),
-      el('li', { text: '検索欄に SQL の語を入れる。「テーブル（CRUD）」でテーブルごとの操作の数を、「列の使われ方」で列を WHERE や JOIN などのどこで使うかを見られる' })));
+      el('li', { text: '検索欄に SQL の語を入れる。「テーブル（CRUD）」でテーブルごとの操作の数を、「列の使われ方」で列を WHERE や JOIN などのどこで使うかを見られる' }),
+      el('li', { text: '一覧で文を選ぶと、右の欄に SQL と呼び出し元を表示する。「影響範囲」では一致した文から API などの入口まで、「呼び出しの流れ」では選んだ文の呼び出し元のコードをさかのぼれる' })));
   if (recent.length) {
     box.append(el('h3', { text: '最近読み込んだフォルダ' }),
       el('ul', { class: 'recent-list' }, ...recent.map((f) =>
-        el('li', {}, el('button', { type: 'button', title: f, text: f, onclick: () => { $('folder').value = f; startLoad(f); } })))));
+        el('li', {}, el('button', { type: 'button', title: f, onclick: () => { $('folder').value = f; startLoad(f); } },
+          el('span', { class: 'recent-name', text: folderName(f) }),
+          el('span', { class: 'recent-parent', text: f }))))));
   }
   $('results-empty').replaceChildren(box);
   $('results-empty').hidden = false;
@@ -2269,6 +2287,11 @@ function initFilesPane() {
   $('files-sql-only').checked = localStorage.getItem('filesSqlOnly') === '1';
   $('files-sql-only').addEventListener('change', () => {
     localStorage.setItem('filesSqlOnly', $('files-sql-only').checked ? '1' : '0');
+    renderFileTree();
+  });
+  $('files-expand').addEventListener('click', () => {
+    ui.closedFolders = new Set();
+    localStorage.setItem('closedFolders', '[]');
     renderFileTree();
   });
   $('files-collapse').addEventListener('click', () => {
@@ -4397,9 +4420,21 @@ function restoreHash() {
 
 // ---------------------------------------------------------------- 一覧と詳細の幅
 
+/** 一覧の欄（SQL の一覧、CRUD 表、列の使われ方の表、影響範囲）を広げるか */
+function setResultsWide(wide) {
+  document.body.classList.toggle('results-wide', wide);
+  const b = $('results-widen');
+  b.textContent = wide ? '元の幅に戻す' : '広げる';
+  b.setAttribute('aria-pressed', String(wide));
+  b.dataset.tip = wide ? '一覧の欄を、広げる前の幅に戻します。'
+    : '一覧の欄を広げます。影響範囲の経路や表が折り返さずに読めます。右の欄は狭くなります。';
+}
+
 function initSplitter() {
   const splitter = $('splitter');
   const root = document.documentElement;
+  setResultsWide(false);
+  $('results-widen').addEventListener('click', () => setResultsWide(!document.body.classList.contains('results-wide')));
   const saved = localStorage.getItem('resultsWidth');
   if (saved) root.style.setProperty('--results-w', saved);
   const savedH = localStorage.getItem('resultsHeight');
@@ -4408,6 +4443,8 @@ function initSplitter() {
     splitter.setPointerCapture(ev.pointerId);
     splitter.classList.add('dragging');
     const work = $('work').getBoundingClientRect();
+    // 広げているあいだにドラッグしたら、広げるのをやめて、ドラッグで幅を決める
+    if (document.body.classList.contains('results-wide')) setResultsWide(false);
     // 上下に並べているときは高さを、左右に並べているときは幅を変える
     const vertical = document.body.classList.contains('layout-v');
     const name = vertical ? '--results-h' : '--results-w';
@@ -4501,7 +4538,8 @@ function bindEvents() {
     if (t) copyText(t.text, ui.view === 'sql' ? 'SQL ' : 'ソース');
   });
 
-  for (const b of $('list-view').querySelectorAll('button')) {
+  // 「広げる」のボタンもタブの並びにあるので、data-list のあるボタンだけをタブにする
+  for (const b of $('list-view').querySelectorAll('button[data-list]')) {
     b.addEventListener('click', () => {
       setListView(b.dataset.list);
       if (b.dataset.list === 'tables') loadTables();
@@ -4574,7 +4612,7 @@ async function init() {
   $('opt-wrap').checked = localStorage.getItem('wrap') !== '0';
   const savedView = localStorage.getItem('listView');
   ui.listView = LIST_VIEWS.includes(savedView) ? savedView : 'statements';
-  for (const b of $('list-view').querySelectorAll('button')) {
+  for (const b of $('list-view').querySelectorAll('button[data-list]')) {
     b.setAttribute('aria-selected', String(b.dataset.list === ui.listView));
   }
   $('sort-label').hidden = ui.listView !== 'statements';
@@ -4606,12 +4644,12 @@ async function init() {
     }
   }
   if (s.loading) {
-    $('folder').value = s.loadingFolder || '';
+    setFolderValue(s.loadingFolder || '');
     showLoading(true, s.progress);
     await waitForLoad();
     return;
   }
-  $('folder').value = s.root || (s.recentFolders && s.recentFolders[0]) || '';
+  setFolderValue(s.root || (s.recentFolders && s.recentFolders[0]) || '');
   ui.generation = s.generation || 0;
   if (ui.generation) {
     await runSearch();

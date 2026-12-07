@@ -67,13 +67,16 @@
     <div class="pane-head files-head">
       <span class="pane-title">ファイル</span>
       <span id="files-summary" class="summary"></span>
-      <button type="button" id="files-collapse" class="icon-btn" data-tip="フォルダをすべて閉じます。">すべて閉じる</button>
       <button type="button" id="files-hide" class="icon-btn" data-tip="ファイルの一覧を隠します。一覧の上の「ファイル一覧」で、また表示します。">隠す</button>
     </div>
     <div class="files-tools">
       <input id="files-filter" type="search" placeholder="ファイル名で絞り込み" spellcheck="false" autocomplete="off">
       <label class="check" data-tip="SQL を書いたファイル（色の付いた印のファイル）だけを表示します。"><input type="checkbox" id="files-sql-only">SQL のあるファイルだけ</label>
       <label class="check" data-tip="検索に一致した文があるファイルだけを表示します。"><input type="checkbox" id="files-hits-only">一致のあるファイルだけ</label>
+      <div class="files-folders">
+        <button type="button" id="files-expand" class="icon-btn" data-tip="フォルダをすべて開きます。">すべて開く</button>
+        <button type="button" id="files-collapse" class="icon-btn" data-tip="フォルダをすべて閉じます。">すべて閉じる</button>
+      </div>
     </div>
     <ul id="file-tree" class="file-tree" role="tree" aria-label="読み込んだファイル"></ul>
   </aside>
@@ -87,6 +90,7 @@
       <button type="button" role="tab" data-list="tables" title="検索に一致した文が、テーブルごとにどの操作をしているかの表">テーブル（CRUD）</button>
       <button type="button" role="tab" data-list="columns" title="検索に一致した文が、列ごとにどの句（WHERE や JOIN など）でその列を使っているかの表">列の使われ方</button>
       <button type="button" role="tab" data-list="impact" data-tip-title="影響範囲" data-tip="検索に一致した文を呼び出している Java のメソッドを、API やスケジュールなどの入口までさかのぼります。テーブルや列を変えるときに、影響する画面や処理を調べるのに使います。" data-tip-ex="update:users">影響範囲</button>
+      <button type="button" id="results-widen" class="small viewer-toggle" aria-pressed="false">広げる</button>
     </div>
     <div id="list-guide" class="guide">
       <span id="list-guide-text" class="guide-text"></span>

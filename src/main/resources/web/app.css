@@ -219,6 +219,9 @@ kbd {
 .work { flex: 1; display: flex; min-width: 0; min-height: 0; }
 body.layout-v .work { flex-direction: column; }
 body.layout-v .results { width: auto; height: var(--results-h, 45%); min-width: 0; min-height: 120px; }
+/* 「広げる」を押したあいだは、一覧の欄を少なくともこの大きさにする（ドラッグで決めた幅のほうが広ければ、その幅のまま） */
+body.results-wide .results { width: max(var(--results-w, 0%), 65%); }
+body.results-wide.layout-v .results { width: auto; height: max(var(--results-h, 45%), 70%); }
 body.layout-v #splitter { width: auto; height: 5px; cursor: row-resize; }
 body.layout-v .detail { min-width: 0; min-height: 160px; }
 .results {
@@ -242,7 +245,8 @@ body.layout-v .detail { min-width: 0; min-height: 160px; }
 .files-head { justify-content: flex-start; flex-wrap: nowrap; }
 .files-head .summary { min-width: 0; }
 .files-head .pane-title { font-weight: 600; color: var(--text); }
-.files-head #files-collapse { margin-left: auto; }
+.files-head #files-hide { margin-left: auto; }
+.files-folders { display: flex; gap: 4px; }
 .files-tools { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
 .files-tools input[type="search"] { width: 100%; padding: 2px 6px; font-size: 13px; }
 .file-tree { list-style: none; margin: 0; padding: 4px 0; overflow: auto; flex: 1; min-height: 0; font-size: 13px; }
@@ -344,6 +348,7 @@ body.layout-v .detail { min-width: 0; min-height: 160px; }
   border-bottom: 3px solid transparent; color: var(--muted); font-size: 14px;
 }
 .view-tabs button:hover { color: var(--text); background: transparent; }
+.view-tabs .viewer-toggle { margin: 4px 0 4px auto; align-self: center; }
 .view-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 .pane-head .segmented { flex: none; }
 .summary { flex: 1; min-width: 6em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -444,8 +449,14 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .empty ol { padding-left: 20px; }
 .recent-list { list-style: none; padding: 0; margin: 8px 0 0; }
 .recent-list button {
-  width: 100%; text-align: left; font-family: var(--mono); font-size: 12px;
-  border: 1px solid var(--border); margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis;
+  width: 100%; display: flex; flex-direction: column; align-items: stretch; gap: 1px; text-align: left;
+  border: 1px solid var(--border); margin-bottom: 4px; overflow: hidden;
+}
+.recent-name { font-weight: 600; }
+/* 長いパスは末尾のフォルダの名前に近い側を残して、先頭を「…」にする */
+.recent-parent {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left;
 }
 .loading {
   position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
@@ -527,9 +538,12 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .detail-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .detail-actions button { font-size: 13px; padding: 2px 10px; }
 .code-toolbar {
-  display: flex; align-items: center; gap: 14px; padding: 0 14px;
+  display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px; padding: 0 14px;
   border-bottom: 1px solid var(--border); font-size: 13px; min-height: 38px;
 }
+/* 右の欄が狭いときは、チェックボックスを次の行に送る（項目の途中では折り返さない） */
+.code-toolbar .check { white-space: nowrap; min-height: 30px; }
+.code-toolbar .tabs { min-height: 38px; }
 .tabs { display: flex; align-self: stretch; }
 .tabs button {
   border: 0; border-radius: 0; background: transparent; padding: 0 12px;
@@ -696,7 +710,8 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 
 @media (max-width: 900px) {
   .main, .work { flex-direction: column; }
-  .results { width: auto; height: 45%; min-width: 0; }
+  .results, body.results-wide .results, body.results-wide.layout-v .results { width: auto; height: 45%; min-width: 0; }
+  #results-widen { display: none; }
   .splitter { display: none; }
   .files, #files-toggle, #files-hide { display: none; }
   .detail { min-width: 0; border-top: 1px solid var(--border); }
