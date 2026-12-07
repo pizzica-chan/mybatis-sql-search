@@ -46,6 +46,9 @@ public final class JavaMapperReader {
             "SelectProvider", "SELECT", "InsertProvider", "INSERT", "UpdateProvider", "UPDATE",
             "DeleteProvider", "DELETE");
     private static final String MYBATIS_ANNOTATIONS = "org.apache.ibatis.annotations";
+    /** 条件演算子と switch 式で、1 つの値だけを使ったときの注記 */
+    private static final String BRANCHED_NOTE = "条件演算子（条件 ? a : b）は条件が成り立つ側の値だけを、switch 式は最初の"
+            + " case の値だけを使いました。ほかの値で使うテーブルと列は入っていません。";
     /** 文を書くアノテーション（@Select、@SelectProvider、@org.apache.ibatis.annotations.Select など）がありそうか */
     private static final java.util.regex.Pattern STATEMENT_MARK =
             java.util.regex.Pattern.compile("(?:@|annotations\\.)(?:Select|Insert|Update|Delete)");
@@ -170,9 +173,13 @@ public final class JavaMapperReader {
         String location = sources.relative(file) + ":" + start;
         List<String> notes = new ArrayList<>();
         evaluator.takeGuessed();
+        evaluator.takeBranched();
         String script = member(a, "value").map(e -> evaluator.eval(e, ctx)).orElse("").trim();
         if (evaluator.takeGuessed()) {
             notes.add("アノテーションの値に、ソースから値が決まらない部分があります。その部分は ${式} の形で残しました。");
+        }
+        if (evaluator.takeBranched()) {
+            notes.add(BRANCHED_NOTE);
         }
         SqlResolver.Resolved resolved = resolveScript(namespace, script, location, databaseId, notes);
         resolved = withSelectKey(method, ctx, resolved);
@@ -257,12 +264,15 @@ public final class JavaMapperReader {
                     MethodDeclaration body = pm.get().method();
                     providerBody = body;
                     evaluator.takeGuessed();
+                    evaluator.takeBranched();
                     // this は Provider に指定したクラス。親クラスのメソッドから呼ぶ table() なども、子クラスで上書きしたものを使う
                     sql = evaluator.evalMethod(body, new ExprEvaluator.Ctx(p.unit(), p.type(), body, provider.get()));
                     boolean guessed = evaluator.takeGuessed();
+                    boolean branched = evaluator.takeBranched();
                     notes.add("Provider のメソッド " + p.type().getNameAsString() + "#" + body.getNameAsString()
                             + " のソースから推定した SQL です。if の中で足す句も、すべて含めています。"
-                            + (guessed ? "ソースから値が決まらない部分は ${式} の形で残しました。" : ""));
+                            + (guessed ? "ソースから値が決まらない部分は ${式} の形で残しました。" : "")
+                            + (branched ? BRANCHED_NOTE : ""));
                     String[] providerLines = sources.text(p.file()).split("\\r\\n|\\n|\\r", -1);
                     int ps = line(body, true);
                     int pe = line(body, false);

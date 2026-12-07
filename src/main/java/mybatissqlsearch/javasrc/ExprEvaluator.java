@@ -32,7 +32,11 @@ import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.TextBlockLiteralExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithSimpleName;
+import com.github.javaparser.ast.expr.SwitchExpr;
+import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
+import com.github.javaparser.ast.stmt.SwitchEntry;
+import com.github.javaparser.ast.stmt.YieldStmt;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -98,6 +102,8 @@ final class ExprEvaluator {
     private final Set<Node> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
     private int depth;
     private boolean guessed;
+    /** 条件演算子か switch 式で、ほかの値を捨てて 1 つの値を使ったか */
+    private boolean branched;
 
     ExprEvaluator(JavaSources sources) {
         this.sources = sources;
@@ -108,6 +114,13 @@ final class ExprEvaluator {
         boolean g = guessed;
         guessed = false;
         return g;
+    }
+
+    /** 前回呼んでから、条件演算子か switch 式でほかの値を捨てたかを返し、記録を消す。 */
+    boolean takeBranched() {
+        boolean b = branched;
+        branched = false;
+        return b;
     }
 
     String eval(Expression e, Ctx ctx) {
@@ -153,7 +166,18 @@ final class ExprEvaluator {
         if (e instanceof ConditionalExpr c) {
             // 実行時の条件は分からないので、条件が成り立つ側を使う
             guessed = true;
+            branched = true;
             return eval(c.getThenExpr(), ctx);
+        }
+        if (e instanceof SwitchExpr s) {
+            // どの case になるかは分からないので、条件演算子と同じく最初の case の値を使う
+            Expression first = firstSwitchValue(s);
+            if (first == null) {
+                return unknown(e);
+            }
+            guessed = true;
+            branched = true;
+            return eval(first, ctx);
         }
         if (e instanceof ArrayInitializerExpr a) {
             return joinAll(a.getValues(), ctx);
@@ -174,6 +198,22 @@ final class ExprEvaluator {
             return evalCreation(o, ctx);
         }
         return unknown(e);
+    }
+
+    /** switch 式の最初の case の値（case 1 -> "a" の "a" か、ブロックの yield の値）。無ければ null */
+    private static Expression firstSwitchValue(SwitchExpr s) {
+        for (SwitchEntry entry : s.getEntries()) {
+            if (entry.getType() == SwitchEntry.Type.EXPRESSION && !entry.getStatements().isEmpty()
+                    && entry.getStatement(0) instanceof ExpressionStmt es) {
+                return es.getExpression();
+            }
+            Optional<YieldStmt> yield = entry.getStatements().stream()
+                    .flatMap(st -> st.findAll(YieldStmt.class).stream()).findFirst();
+            if (yield.isPresent()) {
+                return yield.get().getExpression();
+            }
+        }
+        return null;
     }
 
     /** MyBatis はアノテーションの配列を空白 1 つでつなぐ。 */

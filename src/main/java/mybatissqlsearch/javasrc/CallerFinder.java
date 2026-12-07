@@ -1744,17 +1744,40 @@ public final class CallerFinder {
         if (cls == null) {
             return null;
         }
+        Type returned = null;
         for (MethodDeclaration md : cls.type().getMethodsByName(call.getNameAsString())) {
-            if (md.getParameters().size() != call.getArguments().size()) {
-                continue;
+            if (md.getParameters().size() == call.getArguments().size()) {
+                returned = md.getType();
+                break;
             }
-            String type = Declarations.typeName(md.getType()).replaceAll("<.*", "");
-            if (type.isEmpty() || type.contains(".")) {
-                return type.isEmpty() ? null : type;
+        }
+        if (returned == null) {
+            returned = recordAccessorType(cls.type(), call);
+        }
+        if (returned == null) {
+            return null;
+        }
+        String type = Declarations.typeName(returned).replaceAll("<.*", "");
+        if (type.isEmpty() || type.contains(".")) {
+            return type.isEmpty() ? null : type;
+        }
+        String mapper = Imports.of(cls.unit()).resolve(type, t -> idsByNamespace.containsKey(t)
+                || superOf.containsKey(t) || subsOf.containsKey(t) || nestedByDotted.containsKey(t));
+        return mapper != null ? mapper : type;
+    }
+
+    /**
+     * レコードの成分の取り出し（record Repo(UserMapper mapper) の mapper()）の、成分の型。t がレコードでないか、
+     * 同じ名前の成分が無ければ null。同じ名前のメソッドを書いたレコードでは、呼び出し側がそのメソッドを先に探す
+     */
+    private static Type recordAccessorType(TypeDeclaration<?> t, MethodCallExpr call) {
+        if (!(t instanceof RecordDeclaration r) || !call.getArguments().isEmpty()) {
+            return null;
+        }
+        for (com.github.javaparser.ast.body.Parameter p : r.getParameters()) {
+            if (p.getNameAsString().equals(call.getNameAsString())) {
+                return p.getType();
             }
-            String mapper = Imports.of(cls.unit()).resolve(type, t -> idsByNamespace.containsKey(t)
-                    || superOf.containsKey(t) || subsOf.containsKey(t) || nestedByDotted.containsKey(t));
-            return mapper != null ? mapper : type;
         }
         return null;
     }
@@ -1768,6 +1791,11 @@ public final class CallerFinder {
                         String type = Declarations.typeName(md.getType());
                         return type.isEmpty() ? null : type;
                     }
+                }
+                Type component = recordAccessorType(t, call);
+                if (component != null) {
+                    String type = Declarations.typeName(component);
+                    return type.isEmpty() ? null : type;
                 }
             }
         }
