@@ -301,6 +301,8 @@ public final class CallGraph {
     private final List<XmlBean> xmlBeans = new ArrayList<>();
     /** 引数に渡したクラスの型を返すメソッドの名前と、その引数の位置（{@link Declarations#collectClassTypedMethods}） */
     private final Map<String, Set<Integer>> classTyped = new HashMap<>();
+    /** 引数に渡した値と同じ型を返すメソッドの「名前/引数の数」と、その引数の位置 */
+    private final Map<String, Set<Integer>> valueTyped = new HashMap<>();
     private final List<RawEvent> rawEvents = new ArrayList<>();
     private final List<Listener> listeners = new ArrayList<>();
     private final Map<String, Set<String>> concreteCache = new ConcurrentHashMap<>();
@@ -335,6 +337,7 @@ public final class CallGraph {
                 projectNames.add(m.group(1));
             }
             Declarations.collectClassTypedMethods(text, g.classTyped);
+            Declarations.collectValueTypedMethods(text, g.valueTyped);
         }
         List<RawCall> raw = new ArrayList<>();
         int count = 0;
@@ -475,6 +478,7 @@ public final class CallGraph {
         }
         Declarations declarations = new Declarations(true);
         declarations.classTypedMethods(classTyped);
+        declarations.valueTypedMethods(valueTyped);
         for (MethodCallExpr call : unit.findAll(MethodCallExpr.class)) {
             Recv receiver = receiverOrNull(call.getScope().orElse(null), call, declarations);
             addCall(raw, ids, ctx, projectNames, call, receiver, call.getNameAsString(), call.getArguments().size());
@@ -491,7 +495,7 @@ public final class CallGraph {
             addCall(raw, ids, ctx, projectNames, ref, receiverOrNull(ref.getScope(), ref, declarations), name, -1);
         }
         for (ObjectCreationExpr create : unit.findAll(ObjectCreationExpr.class)) {
-            String type = Declarations.typeName(create.getType());
+            String type = declarations.createdType(create);
             if (!type.isEmpty()) {
                 addCall(raw, ids, ctx, projectNames, create, new Recv(Receiver.TYPE, type, null), CONSTRUCTOR,
                         create.getArguments().size());
@@ -1077,6 +1081,10 @@ public final class CallGraph {
         if (scope instanceof TypeExpr t) {
             String type = Declarations.typeName(t.getType());
             return type.isEmpty() ? null : new Recv(Receiver.TYPE, type, null);
+        }
+        if (scope instanceof MethodCallExpr mc && declarations.typedArgument(mc) != null) {
+            // SpringUtils.getAopProxy(this).find() は、渡した this の型
+            return receiver(declarations.typedArgument(mc), at, declarations);
         }
         String value = declarations.valueType(scope);
         if (value == null && scope instanceof MethodCallExpr mc) {

@@ -16,7 +16,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * 引数に渡したクラスの型を返すヘルパー（SpringUtils.getBean(UserMapper.class) のような &lt;T&gt; T bean(Class&lt;T&gt;)）と、
- * super.フィールド からの mapper の呼び出しを、呼び出し元の検索と呼び出しの木の両方が見つけることを確かめる
+ * 渡した値と同じ型を返すヘルパー（&lt;T&gt; T getAopProxy(T invoker)）と、super.フィールド からの mapper の呼び出しを、
+ * 呼び出し元の検索と呼び出しの木の両方が見つけることを確かめる
  */
 class HelperAndSuperCallsTest {
 
@@ -26,7 +27,7 @@ class HelperAndSuperCallsTest {
     private static CallGraph graph;
 
     private static final List<String> IDS = List.of("helper", "helperVar", "helperTypeArg", "helperField",
-            "helperSecondArg", "listHelper", "objectHelper", "superField", "superGetter");
+            "helperSecondArg", "listHelper", "objectHelper", "superField", "superGetter", "proxyArg");
 
     private static void write(String relative, String text) throws Exception {
         Path p = dir.resolve(relative);
@@ -54,6 +55,7 @@ class HelperAndSuperCallsTest {
                     public static <K, T extends Object> T named(String name, Class<? extends T> type) { return null; }
                     public static <T> List<T> all(Class<T> type) { return null; }
                     public static Object any(Class<?> type) { return null; }
+                    public static <T> T proxy(T invoker) { return invoker; }
                 }
                 """);
         write("s/Base.java", """
@@ -78,6 +80,9 @@ class HelperAndSuperCallsTest {
                     public Object g() { return Beans.any(UserMapper.class).objectHelper(); }
                     public Object h() { return super.baseMapper.superField(); }
                     public Object i() { return super.getBase().superGetter(); }
+                    public Object j() { return Beans.proxy(field).proxyArg(); }
+                    public Object k() { return Beans.proxy(this).a(); }
+                    public Object l() { var p = Beans.proxy(this); return p.b(); }
                 }
                 """);
         result = MapperScanner.load(dir, null, true);
@@ -115,6 +120,25 @@ class HelperAndSuperCallsTest {
         assertEquals(List.of(), callers("objectHelper"));
         assertEquals(List.of(), graphCallers("listHelper"));
         assertEquals(List.of(), graphCallers("objectHelper"));
+    }
+
+    @Test
+    void helpersReturningTheTypeOfTheValue() {
+        // <T> T proxy(T invoker) の戻り値は、渡した値の型（RuoYi の SpringUtils.getAopProxy(this) など）
+        assertEquals(List.of("Svc.j"), callers("proxyArg"));
+        assertEquals(List.of("Svc.j"), graphCallers("proxyArg"));
+        assertEquals(List.of("Svc.k"), methodCallers("Svc.a"));
+        assertEquals(List.of("Svc.l"), methodCallers("Svc.b"));
+    }
+
+    /** 呼び出しの木で、メソッドを呼んでいるメソッド */
+    private static List<String> methodCallers(String displayName) {
+        for (int i = 0; i < graph.size(); i++) {
+            if (graph.method(i).displayName().equals(displayName)) {
+                return graph.callersOf(i).stream().map(c -> graph.method(c.from()).displayName()).toList();
+            }
+        }
+        throw new AssertionError("メソッドがありません: " + displayName);
     }
 
     @Test

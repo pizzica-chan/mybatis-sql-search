@@ -15,7 +15,7 @@
 | 知識 | 置き場所 |
 |---|---|
 | ソースに書いた型の単純名を、import とパッケージから、パッケージ付きの名前にする | `javasrc.Imports`。`CompilationUnit.getImports()` を直接読まない |
-| 変数と式の型の推定（宣言、`var`、`getBean(UserMapper.class)` や `<T> T bean(Class<T> type)` のような、引数に渡したクラスの型を返すメソッド） | `javasrc.Declarations`。呼び出し元の検索と呼び出しの木の両方から使う |
+| 変数と式の型の推定（宣言、`var`、`getBean(UserMapper.class)` や `<T> T bean(Class<T> type)` のような、引数に渡したクラスの型を返すメソッド、`<T> T getAopProxy(T invoker)` のような、渡した値の型を返すメソッド、`holder.new Inner()` の内部クラス） | `javasrc.Declarations`。呼び出し元の検索と呼び出しの木の両方から使う |
 | enum の定数のフィールドに入る値を書いた式（`Sort.NAME.column`、`Sort.NAME.getColumn()`） | `javasrc.EnumFields`。`${...}` の値と Provider の SQL の両方から使う |
 | 継承するだけで文を作るライブラリ（MyBatis-Plus など） | `javasrc.Library`。ライブラリを足すときは 1 行足す |
 | MyBatis-Plus がエンティティから作るテーブル名 | 規則は `javasrc.MybatisPlusTables`、設定ファイルの読み取りは `core.MybatisPlusConfig` |

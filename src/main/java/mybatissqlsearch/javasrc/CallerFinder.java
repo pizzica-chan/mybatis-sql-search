@@ -56,6 +56,8 @@ public final class CallerFinder {
     static final Set<String> SESSION_METHODS = Set.of(
             "selectOne", "selectList", "selectMap", "selectCursor", "select", "insert", "update", "delete");
     private static final int MAX_CODE = 200;
+    /** 条件演算子を含む文の id の、組み合わせの候補の上限 */
+    private static final int MAX_ID_CANDIDATES = 50;
     /** メソッドの呼び出しとメソッド参照の名前（.name( と ::name） */
     private static final Pattern MEMBER_CALL = Pattern.compile(
             "(?:\\.\\s*([A-Za-z_$][\\w$]*)\\s*\\(|::\\s*([A-Za-z_$][\\w$]*))");
@@ -94,6 +96,13 @@ public final class CallerFinder {
      * MyBatis-Plus の BaseMapper のようにライブラリが作る文や、jar の中の mapper の文を呼んでいる所
      */
     private final Map<String, List<Caller>> unresolved = new LinkedHashMap<>();
+    /** SqlSession のメソッドに渡した文の id の値が決まらない呼び出し（session.selectList(idOf(type)) など） */
+    private final List<Caller> undeterminedIds = new ArrayList<>();
+    /**
+     * 相手の型が決まらない式から、文の id と同じ名前のメソッドを呼んでいる所（getHolder().get().findAll() など）。
+     * mapper の呼び出しかもしれないが、どの文の呼び出し元にも入れていない
+     */
+    private final List<Caller> untypedCalls = new ArrayList<>();
     /**
      * ソースのどこかで default メソッドか、MyBatis の @Flush を付けたメソッドとして書いたメソッドの名前。
      * mapper のこれらのメソッドの呼び出しは、文が無くてよい
@@ -243,6 +252,16 @@ public final class CallerFinder {
     /** {@link #find} で見つけた、SQL の見つからない mapper の呼び出し */
     public Map<String, List<Caller>> unresolvedCalls() {
         return unresolved;
+    }
+
+    /** {@link #find} で見つけた、SqlSession に渡した文の id の値が決まらない呼び出し */
+    public List<Caller> undeterminedIdCalls() {
+        return undeterminedIds;
+    }
+
+    /** {@link #find} で見つけた、相手の型が決まらない式から文の id と同じ名前のメソッドを呼んでいる所 */
+    public List<Caller> untypedCalls() {
+        return untypedCalls;
     }
 
     private Pattern namesPattern() {
@@ -408,10 +427,15 @@ public final class CallerFinder {
         findMapperBases(javaFiles);
         findIdWrappers(javaFiles);
         Map<String, Set<Integer>> classTyped = new HashMap<>();
+        Map<String, Set<Integer>> valueTyped = new HashMap<>();
         for (Path file : javaFiles) {
-            Declarations.collectClassTypedMethods(sources.textOnce(file), classTyped);
+            // textOnce は文字列を残さないので、1 回だけ読む
+            String text = sources.textOnce(file);
+            Declarations.collectClassTypedMethods(text, classTyped);
+            Declarations.collectValueTypedMethods(text, valueTyped);
         }
         declarations.classTypedMethods(classTyped);
+        declarations.valueTypedMethods(valueTyped);
         int count = 0;
         // mapper の名前が出てこないが、親クラスのフィールドの mapper を使うかもしれないファイル
         List<Path> subclassCandidates = new ArrayList<>();
@@ -504,6 +528,9 @@ public final class CallerFinder {
         }
         String type = typeOf(scope, at);
         if (type == null || type.isEmpty() || type.equals(VAR_UNKNOWN)) {
+            if (allIds.contains(method) && maybeMapper(scope)) {
+                untypedCalls.add(callerAt(at));
+            }
             return;
         }
         Set<String> ns = namespaces(unit, typeVariableBound(type, at));
@@ -517,6 +544,22 @@ public final class CallerFinder {
         }
         addCaller(unresolved, ns.iterator().next() + "#" + method, callerAt(at));
     }
+
+    /**
+     * 型の決まらない式が mapper かもしれないか。式の中に mapper か dao の語があるもの（getLogMapper()、orderDao など）。
+     * Mockito の verify(userMapper).find() や when(userMapper).find() は、モックを確かめるだけで SQL を実行しないので除く。
+     * getSqlSession().selectList(...) は、文の id の値が決まらない SqlSession の呼び出しとして別に調べるので除く
+     */
+    private static boolean maybeMapper(Expression scope) {
+        if (scope instanceof MethodCallExpr m && (MOCK_METHODS.contains(m.getNameAsString())
+                || SESSION_GETTERS.contains(m.getNameAsString()))) {
+            return false;
+        }
+        return MAPPER_WORD.matcher(scope.toString()).find();
+    }
+
+    private static final Pattern MAPPER_WORD = Pattern.compile("(?i)mapper|dao");
+    private static final Set<String> MOCK_METHODS = Set.of("verify", "when", "then");
 
     /** 文の id か SqlSession のメソッドと同じ名前のメソッドを、呼び出すか参照しているか */
     private boolean callsStatementName(String text) {
@@ -729,6 +772,40 @@ public final class CallerFinder {
         String in = Imports.of(unit).single(simple);
         return in != null && FOREIGN_PACKAGES.stream().anyMatch(in::startsWith);
     }
+
+    /**
+     * SqlSession の変数のメソッドに渡した文の id の値が決まらないか。条件演算子の片方の値だけが決まらないもの
+     * （NS + (name != null ? name : "findAll")）も含める。id を引数で受け取って渡す共通の DAO のメソッド
+     * （その呼び出し元で id を読む）の中の呼び出しは除く
+     */
+    private boolean undeterminedSessionId(CompilationUnit unit, MethodCallExpr call) {
+        if (!SESSION_METHODS.contains(call.getNameAsString()) || call.getArguments().isEmpty()
+                || !(sessionReceiver(call) || call.getScope().orElse(null) instanceof MethodCallExpr m
+                        && m.getArguments().isEmpty() && SESSION_GETTERS.contains(m.getNameAsString()))) {
+            return false;
+        }
+        MethodDeclaration md = call.findAncestor(MethodDeclaration.class).orElse(null);
+        if (md != null && idWrappers.containsKey(md.getNameAsString() + "/" + md.getParameters().size())) {
+            return false;
+        }
+        Expression arg = call.getArgument(0);
+        if (statementIds(unit, arg, call).isEmpty()) {
+            return true;
+        }
+        for (ConditionalExpr c : arg.findAll(ConditionalExpr.class)) {
+            for (Expression branch : List.of(c.getThenExpr(), c.getElseExpr())) {
+                boolean otherLiteral = branch instanceof com.github.javaparser.ast.expr.LiteralExpr
+                        && !(branch instanceof StringLiteralExpr);
+                if (!otherLiteral && statementIds(unit, branch, call).isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** SqlSessionDaoSupport などが SqlSession を返すメソッド */
+    private static final Set<String> SESSION_GETTERS = Set.of("getSqlSession", "getSqlSessionTemplate");
 
     /** 呼び出しの相手が、SqlSession（SqlSessionTemplate を含む）の型で宣言した変数か */
     private boolean sessionReceiver(MethodCallExpr call) {
@@ -1048,6 +1125,9 @@ public final class CallerFinder {
                 }
                 if (found.isEmpty() && call.getScope().isPresent()) {
                     noteUnresolved(unit.get(), call.getScope().get(), call.getNameAsString(), call);
+                }
+                if (undeterminedSessionId(unit.get(), call)) {
+                    undeterminedIds.add(callerAt(call));
                 }
             } catch (RuntimeException e) {
                 // 1 つの呼び出しで失敗しても、ほかの呼び出しは調べる
@@ -1430,6 +1510,21 @@ public final class CallerFinder {
             both.addAll(statementIds(evaluator, unit, c.getElseExpr(), at));
             return both;
         }
+        // 一部を条件演算子で選ぶ id（NS + (admin ? "findAll" : "findMine")）は、左と右の値の組み合わせのすべて
+        if (arg instanceof BinaryExpr b && b.getOperator() == BinaryExpr.Operator.PLUS
+                && b.findFirst(ConditionalExpr.class).isPresent()) {
+            List<String> left = statementIds(evaluator, unit, b.getLeft(), at);
+            List<String> right = left.isEmpty() ? List.of() : statementIds(evaluator, unit, b.getRight(), at);
+            List<String> out = new ArrayList<>();
+            for (String l : left) {
+                for (String r : right) {
+                    if (out.size() < MAX_ID_CANDIDATES) {
+                        out.add(l + r);
+                    }
+                }
+            }
+            return out;
+        }
         // String.format("%s.find", NS) や String.join(".", NS, "find")、StringBuilder の toString() も評価する
         if (!(arg instanceof BinaryExpr || arg instanceof NameExpr || arg instanceof FieldAccessExpr
                 || arg instanceof MethodCallExpr)) {
@@ -1528,6 +1623,11 @@ public final class CallerFinder {
         if (scope instanceof EnclosedExpr e) {
             return typeOf(e.getInner(), at);
         }
+        if (scope instanceof ThisExpr t && t.getTypeName().isEmpty()) {
+            // SpringUtils.getAopProxy(this) の this は、書いたクラスの型
+            return at.findAncestor(TypeDeclaration.class).map(d -> ((TypeDeclaration<?>) d).getNameAsString())
+                    .orElse(null);
+        }
         if (scope instanceof TypeExpr t) {
             // itemMapper::findById の itemMapper も、構文の上では型の名前として読まれるので、まず変数として探す
             if (t.getType() instanceof ClassOrInterfaceType c && c.getScope().isEmpty()) {
@@ -1563,6 +1663,10 @@ public final class CallerFinder {
         if (scope instanceof com.github.javaparser.ast.expr.ArrayAccessExpr a) {
             return declarations.arrayElementTypeName(a);
         }
+        if (scope instanceof MethodCallExpr helper && declarations.typedArgument(helper) != null) {
+            // Beans.proxy(userMapper).find() は、渡した userMapper の型
+            return typeOf(declarations.typedArgument(helper), at);
+        }
         String value = declarations.valueType(scope);
         // getMapper(UserMapper.class) は、同じクラスに <T> T getMapper(Class<T>) を書いていても引数の型にする
         if (value == null && scope instanceof MethodCallExpr m
@@ -1571,9 +1675,56 @@ public final class CallerFinder {
         }
         if (value == null && scope instanceof MethodCallExpr m) {
             // List<UserMapper> mappers の mappers.get(0)
-            return declarations.elementTypeName(m);
+            String element = declarations.elementTypeName(m);
+            if (element != null && !element.isEmpty()) {
+                return element;
+            }
+            // Bootstrap.getInstance().getLogMapper().find() の getLogMapper() のような、ほかのクラスのメソッドの戻り値
+            String returned = otherReturnType(m, at);
+            return returned != null ? returned : element;
         }
         return value;
+    }
+
+    /**
+     * holder.getUserMapper() や Bootstrap.getInstance().getUserMapper() のように、ほかのクラスで宣言したメソッドの
+     * 戻り値の型。呼び出した式の型のクラスから、名前と引数の数の合うメソッドを探す。戻り値の型が mapper なら、
+     * そのメソッドを書いたファイルの import とパッケージから namespace にする。分からなければ null
+     */
+    private String otherReturnType(MethodCallExpr call, Node at) {
+        Expression scope = call.getScope().orElse(null);
+        CompilationUnit unit = at.findCompilationUnit().orElse(null);
+        if (scope == null || scope instanceof ThisExpr || unit == null) {
+            return null;
+        }
+        String owner;
+        if (scope instanceof NameExpr n && Character.isUpperCase(n.getNameAsString().charAt(0))
+                && declarations.declaredType(at, n.getNameAsString(), false) == null) {
+            // Bootstrap.getInstance() のような static メソッドの呼び出し
+            owner = n.getNameAsString();
+        } else {
+            owner = typeOf(scope, at);
+        }
+        if (owner == null || owner.isEmpty() || owner.equals(VAR_UNKNOWN)) {
+            return null;
+        }
+        Cls cls = findClass(unit, owner);
+        if (cls == null) {
+            return null;
+        }
+        for (MethodDeclaration md : cls.type().getMethodsByName(call.getNameAsString())) {
+            if (md.getParameters().size() != call.getArguments().size()) {
+                continue;
+            }
+            String type = Declarations.typeName(md.getType()).replaceAll("<.*", "");
+            if (type.isEmpty() || type.contains(".")) {
+                return type.isEmpty() ? null : type;
+            }
+            String mapper = Imports.of(cls.unit()).resolve(type, t -> idsByNamespace.containsKey(t)
+                    || superOf.containsKey(t) || subsOf.containsKey(t) || nestedByDotted.containsKey(t));
+            return mapper != null ? mapper : type;
+        }
+        return null;
     }
 
     /** getUserMapper().findById(id) の getUserMapper() のように、同じクラスか外側のクラスで宣言したメソッドの戻り値の型 */

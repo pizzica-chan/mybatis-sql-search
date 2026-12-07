@@ -80,6 +80,33 @@ final class Declarations {
         classTyped = methods;
     }
 
+    /**
+     * 引数に渡した値と同じ型を返すメソッド（&lt;T&gt; T getAopProxy(T invoker)）の「名前/引数の数」と、その引数の位置。
+     * プロジェクトのソースから {@link #collectValueTypedMethods} で集めたもの
+     */
+    private Map<String, Set<Integer>> valueTyped = Map.of();
+
+    void valueTypedMethods(Map<String, Set<Integer>> methods) {
+        valueTyped = methods;
+    }
+
+    /**
+     * 渡した値と同じ型を返すメソッドの呼び出し（SpringUtils.getAopProxy(this)）なら、その値の式。
+     * 呼び出しの型は、この式の型にする。当たらなければ null
+     */
+    Expression typedArgument(MethodCallExpr m) {
+        Set<Integer> at = valueTyped.get(m.getNameAsString() + "/" + m.getArguments().size());
+        if (at == null) {
+            return null;
+        }
+        for (int i : at) {
+            if (i < m.getArguments().size()) {
+                return m.getArgument(i);
+            }
+        }
+        return null;
+    }
+
     /** 型変数の宣言、戻り値の型、メソッドの名前、引数の並び（&lt;T&gt; T mapper(Class&lt;T&gt; type)） */
     private static final Pattern CLASS_TYPED = Pattern.compile(
             "<([^<>]*(?:<[^<>]*>[^<>]*)*)>\\s*([A-Za-z_$][\\w$]*)\\s+([A-Za-z_$][\\w$]*)\\s*\\(([^)]*)\\)");
@@ -105,6 +132,30 @@ final class Declarations {
             for (int i = 0; i < params.size(); i++) {
                 if (classOf.matcher(params.get(i)).matches()) {
                     out.computeIfAbsent(m.group(3), k -> new HashSet<>()).add(i);
+                }
+            }
+        }
+    }
+
+    /**
+     * ソースの中の、引数に渡した値と同じ型を返すメソッド（&lt;T&gt; T getAopProxy(T invoker) のように、戻り値の型が
+     * メソッドの型変数で、その型変数の値を受け取るもの）を、「名前/引数の数」と引数の位置にして out に足す。
+     * RuoYi の SpringUtils.getAopProxy(this).selectDeptList(dept) のように、自分のプロキシを通して自分のメソッドを呼ぶ
+     * 書き方の型を決めるのに使う
+     */
+    static void collectValueTypedMethods(String text, Map<String, Set<Integer>> out) {
+        Matcher m = CLASS_TYPED.matcher(text);
+        while (m.find()) {
+            String ret = m.group(2);
+            if (!typeParameterNames(m.group(1)).contains(ret)) {
+                continue;
+            }
+            Pattern valueOf = Pattern.compile("(?s)\\s*(?:(?:final|@[\\w.]+(?:\\([^)]*\\))?)\\s+)*"
+                    + Pattern.quote(ret) + "\\s+[A-Za-z_$][\\w$]*\\s*");
+            List<String> params = m.group(4).isBlank() ? List.of() : splitTopLevel(m.group(4));
+            for (int i = 0; i < params.size(); i++) {
+                if (valueOf.matcher(params.get(i)).matches()) {
+                    out.computeIfAbsent(m.group(3) + "/" + params.size(), k -> new HashSet<>()).add(i);
                 }
             }
         }
@@ -146,7 +197,39 @@ final class Declarations {
 
     /** 値の式から分かる型（{@link #typeOfValue}）。プロジェクトで書いた、引数に渡したクラスの型を返すメソッドも見る */
     String valueType(Expression e) {
+        while (e instanceof EnclosedExpr en) {
+            e = en.getInner();
+        }
+        if (e instanceof ObjectCreationExpr o && o.getScope().isPresent() && o.getAnonymousClassBody().isEmpty()) {
+            return createdType(o);
+        }
         return typeOfValue(e, classTyped);
+    }
+
+    /**
+     * new で作るクラスの型の名前。外側のオブジェクトから内部クラスを作る式（holder.new Inner()）は、
+     * 外側の変数の型から Holder.Inner にする（Inner だけでは、ほかのクラスのファイルで型が決まらない）。
+     * 外側の型が分からなければ、書いた名前のまま
+     */
+    String createdType(ObjectCreationExpr o) {
+        String t = typeName(o.getType());
+        if (o.getScope().isEmpty() || t.isEmpty() || t.contains(".")) {
+            return t;
+        }
+        Expression outer = o.getScope().get();
+        while (outer instanceof EnclosedExpr en) {
+            outer = en.getInner();
+        }
+        String outerType = null;
+        if (outer instanceof ObjectCreationExpr oc && oc.getAnonymousClassBody().isEmpty()) {
+            outerType = createdType(oc);
+        } else {
+            Found f = outer instanceof NameExpr n ? find(o, n.getNameAsString(), false)
+                    : outer instanceof FieldAccessExpr fa && fa.getScope() instanceof ThisExpr
+                    ? find(o, fa.getNameAsString(), true) : null;
+            outerType = f == null || f.type().isEmpty() || f.type().equals(VAR_UNKNOWN) ? null : f.type();
+        }
+        return outerType == null || outerType.isEmpty() ? t : outerType.replaceAll("<.*", "") + "." + t;
     }
 
     void clear() {
@@ -236,6 +319,18 @@ final class Declarations {
             Expression init = v.getInitializer().orElse(null);
             while (init instanceof EnclosedExpr en) {
                 init = en.getInner();
+            }
+            if (init instanceof ObjectCreationExpr oc && oc.getScope().isPresent()) {
+                String t = createdType(oc);
+                return t.isEmpty() ? null : t;
+            }
+            if (init instanceof MethodCallExpr mc && typedArgument(mc) != null) {
+                // var proxy = SpringUtils.getAopProxy(this); は、渡した値の型
+                init = typedArgument(mc);
+                if (init instanceof ThisExpr t && t.getTypeName().isEmpty()) {
+                    return v.findAncestor(TypeDeclaration.class).map(td -> ((TypeDeclaration<?>) td).getNameAsString())
+                            .orElse(null);
+                }
             }
             Found f = null;
             if (init instanceof NameExpr ne) {
@@ -529,11 +624,15 @@ final class Declarations {
 
     private static String variableType(VariableDeclarator v, boolean preferCreatedType,
                                        Map<String, Set<Integer>> classTyped) {
+        // holder.new Inner() の型は外側の変数の型から決めるので、ここでは決めない（var は inferVar で、型を書いた
+        // 変数は書いた型にする）
+        boolean innerOfObject = v.getInitializer().orElse(null) instanceof ObjectCreationExpr created
+                && created.getScope().isPresent();
         if (v.getType().isVarType()) {
-            String t = v.getInitializer().map(e -> typeOfValue(e, classTyped)).orElse(null);
+            String t = innerOfObject ? null : v.getInitializer().map(e -> typeOfValue(e, classTyped)).orElse(null);
             return t == null ? VAR_UNKNOWN : t;
         }
-        if (preferCreatedType && v.getInitializer().orElse(null) instanceof ObjectCreationExpr o
+        if (preferCreatedType && !innerOfObject && v.getInitializer().orElse(null) instanceof ObjectCreationExpr o
                 && o.getAnonymousClassBody().isEmpty()) {
             String created = typeName(o.getType());
             if (!created.isEmpty()) {

@@ -153,6 +153,32 @@ final class LibraryReport {
         return List.copyOf(out);
     }
 
+    /** SqlSession に渡した文の id の値が決まらない呼び出しがあれば、その呼び出しが呼び出し元に入らないことを警告する */
+    static void undeterminedIds(List<Caller> calls, List<String> warnings) {
+        if (calls.isEmpty()) {
+            return;
+        }
+        String where = calls.stream().limit(3).map(c -> c.relativePath() + ":" + c.line())
+                .collect(Collectors.joining("、")) + (calls.size() > 3 ? " ほか" : "");
+        warnings.add("文の id の値が決まらない SqlSession の呼び出しが " + calls.size() + " か所あります（" + where + "）。"
+                + "メソッドの戻り値や引数から組み立てた id と、条件演算子の片方の値は読めないので、"
+                + "この呼び出しはその id の文の呼び出し元と影響範囲に入りません");
+    }
+
+    /**
+     * 相手の型が決まらない式から文の id と同じ名前のメソッドを呼んでいる所があれば、mapper の呼び出しなら呼び出し元に
+     * 入っていないことを警告する
+     */
+    static void untypedCalls(List<Caller> calls, List<String> warnings) {
+        if (calls.isEmpty()) {
+            return;
+        }
+        String where = calls.stream().limit(3).map(c -> c.relativePath() + ":" + c.line() + "（" + c.code() + "）")
+                .collect(Collectors.joining("、")) + (calls.size() > 3 ? " ほか" : "");
+        warnings.add("型が決まらない式から、文の id と同じ名前のメソッドを呼んでいる所が " + calls.size() + " か所あります（"
+                + where + "）。mapper の呼び出しなら、その文の呼び出し元と影響範囲に入っていません");
+    }
+
     /** ライブラリの型を継承した mapper の呼び出しの理由。mapper に書いたメソッドは、ライブラリが作る文と分けて書く */
     private static String libraryReason(String mapper, LibraryMappers.LibraryMapper lib, List<UnresolvedCall> calls) {
         List<String> declared = calls.stream().map(UnresolvedCall::method)
