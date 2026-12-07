@@ -2403,7 +2403,9 @@ async function loadFlow(idx) {
 
 const FLOW_HELP = '文を呼び出しているメソッドを 1 段目に表示し、そのメソッドの呼び出し元を 2 段目、3 段目と下に並べます。'
   + '呼び出し元が 1 つだけなら続けて開き、2 つ以上なら、段の下の候補から選んだものを開きます。'
-  + 'いちばん上の行には開いた段を入口から文までの順に並べ、名前を押すとその段に移ります。';
+  + 'いちばん上の行には開いた段を入口から文までの順に並べ、名前を押すとその段に移ります。'
+  + 'コードでは、上の段のメソッドを呼んでいる行の背景に色を付けます。文を直接呼んでいる行（mapper のメソッドの呼び出しなど）は、'
+  + 'どの段でも行番号の横に橙色の線を引き、文の名前に色を付けます。';
 
 /** 見出しと、文を呼び出している所の候補 */
 function renderFlow() {
@@ -2594,7 +2596,10 @@ function flowCard(node, level) {
     el('div', { class: 'flow-card' }, head, flowCode(node), flowCallers(node, level)));
 }
 
-/** メソッドのコード。呼び出しの行に印を付け、その行で呼んでいる名前に色を付ける */
+/**
+ * メソッドのコード。上の段のメソッド（1 段目では文）を呼んでいる行に印を付け、その行で呼んでいる名前に色を付ける。
+ * 2 段目から先の段でも、文を直接呼んでいる行（Service から mapper のメソッドを呼ぶ行など）に別の印を付け、文の名前に色を付ける
+ */
 function flowCode(node) {
   if (node.error) return el('div', { class: 'code-msg', text: node.error });
   const text = node.text;
@@ -2602,16 +2607,36 @@ function flowCode(node) {
   for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
   const at = node.line - node.start;
   const ranges = [];
-  if (node.callee && at >= 0 && at < starts.length) {
-    const s = starts[at];
-    const e = at + 1 < starts.length ? starts[at + 1] - 1 : text.length;
-    const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${node.callee.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'u');
+  const seen = new Set();
+  // i 行目（0 から数える）で呼んでいる name に色を付ける
+  const markName = (i, name) => {
+    if (!name || i < 0 || i >= starts.length) return;
+    const s = starts[i];
+    const e = i + 1 < starts.length ? starts[i + 1] - 1 : text.length;
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replace(/[$]/g, '\\$&')}(?![\\p{L}\\p{N}_$])`, 'u');
     const hit = text.slice(s, e).match(re);
-    if (hit) ranges.push([s + hit.index, s + hit.index + node.callee.length]);
+    if (hit && !seen.has(s + hit.index)) {
+      seen.add(s + hit.index);
+      ranges.push([s + hit.index, s + hit.index + name.length]);
+    }
+  };
+  markName(at, node.callee);
+  const statementCalls = [];
+  for (const st of ui.flow ? ui.flow.starts : []) {
+    const i = st.line - node.start;
+    if (st.path !== node.path || i < 0 || i >= starts.length) continue;
+    statementCalls.push(i);
+    markName(i, st.callee);
   }
+  ranges.sort((a, b) => a[0] - b[0]);
   const box = el('div', { class: 'code flow-code' + ($('opt-wrap').checked ? ' wrap' : '') });
   box.append(buildCodeLines(text, tokenizeJava(text), ranges, node.start));
-  const target = box.querySelectorAll('.line')[at];
+  const lines = box.querySelectorAll('.line');
+  for (const i of statementCalls) {
+    lines[i].classList.add('stmt-call');
+    lines[i].setAttribute('data-tip', `この行で ${shortStatementId(ui.flow.statement)} を呼んでいます。`);
+  }
+  const target = lines[at];
   if (target) target.classList.add('target');
   if (node.clipped) {
     box.prepend(el('div', { class: 'flow-clip', text: `メソッドが長いので、呼び出しの行の前後 ${node.text.split('\n').length} 行だけを表示しています。` }));

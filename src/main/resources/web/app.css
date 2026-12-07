@@ -761,6 +761,8 @@ button.count.clause { --type-color: var(--accent); }
 .def-path { margin-left: auto; padding-left: 6px; white-space: nowrap; }
 .code .line.target { background: var(--select); }
 .code .line.target .ln { background: var(--select); box-shadow: inset -3px 0 0 var(--select-border); color: var(--text); }
+/* 呼び出しの流れで、文を直接呼んでいる行。上の段を呼ぶ行（.target）と見分けられるように、行番号の横の線の色を変える。1 段目の呼び出しの行にも引くので、.target より後ろに書く */
+.code .line.stmt-call .ln { box-shadow: inset -3px 0 0 var(--mark-current); color: var(--text); }
 
 /* 条件を組み立てる */
 .dialog.builder { width: min(820px, 94vw); }
