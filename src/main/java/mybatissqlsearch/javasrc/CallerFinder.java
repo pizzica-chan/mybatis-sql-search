@@ -1621,7 +1621,7 @@ public final class CallerFinder {
     private String ownerType(Expression owner, Node at) {
         String type = typeOf(owner, at);
         if ((type == null || type.isEmpty()) && owner instanceof NameExpr n
-                && Character.isUpperCase(n.getNameAsString().charAt(0))
+                && (Character.isUpperCase(n.getNameAsString().charAt(0)) || isTypeName(at, n.getNameAsString()))
                 && declarations.declaredType(at, n.getNameAsString(), false) == null) {
             return n.getNameAsString();
         }
@@ -1708,7 +1708,8 @@ public final class CallerFinder {
             return null;
         }
         String owner;
-        if (scope instanceof NameExpr n && Character.isUpperCase(n.getNameAsString().charAt(0))
+        if (scope instanceof NameExpr n
+                && (Character.isUpperCase(n.getNameAsString().charAt(0)) || isTypeName(at, n.getNameAsString()))
                 && declarations.declaredType(at, n.getNameAsString(), false) == null) {
             // Bootstrap.getInstance() のような static メソッドの呼び出し
             owner = n.getNameAsString();
@@ -1899,12 +1900,18 @@ public final class CallerFinder {
         return imports.single(type) == null && candidates.size() == 1 ? candidates : Set.of();
     }
 
+    /** at を書いたファイルで、name がクラスの名前か（{@link #isTypeName(CompilationUnit, String)}） */
+    private boolean isTypeName(Node at, String name) {
+        CompilationUnit unit = at.findCompilationUnit().orElse(null);
+        return unit != null && isTypeName(unit, name);
+    }
+
     /**
      * ResourceUtil.query() の ResourceUtil のように、名指しの import、同じパッケージ、* の import、同じファイルか
-     * java.lang のクラスの名前か。mapper の名前は含めない
+     * java.lang のクラスの名前か。小文字で始まるクラスの名前（JeecgBoot の oConvertUtils）も含める。mapper の名前は含めない
      */
     private boolean isTypeName(CompilationUnit unit, String name) {
-        if (name.isEmpty() || !Character.isUpperCase(name.charAt(0)) || namespacesBySimple.containsKey(name)) {
+        if (name.isEmpty() || namespacesBySimple.containsKey(name)) {
             return false;
         }
         Imports imports = Imports.of(unit);

@@ -1288,7 +1288,8 @@ public final class VariableTracer {
                 }
             }
         }
-        if (!Character.isUpperCase(last.charAt(0))) {
+        // 小文字で始まる名前は 1 つの名前（JeecgBoot の oConvertUtils）だけをクラスの名前として探す
+        if (!Character.isUpperCase(last.charAt(0)) && !(scope instanceof NameExpr)) {
             return Optional.empty();
         }
         return types.resolveType(text, new ExprEvaluator.Ctx(unit, type, null));

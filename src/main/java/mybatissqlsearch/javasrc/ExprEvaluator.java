@@ -33,9 +33,11 @@ import com.github.javaparser.ast.expr.TextBlockLiteralExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.nodeTypes.NodeWithSimpleName;
 import com.github.javaparser.ast.stmt.ReturnStmt;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -430,11 +432,11 @@ final class ExprEvaluator {
         List<JavaSources.TypeLocation> out = new ArrayList<>();
         Optional<Expression> scope = m.getScope();
         if (scope.isPresent() && !(scope.get() instanceof ThisExpr) && !(scope.get() instanceof SuperExpr)) {
-            // 型の名前（SqlUtils、com.example.SqlUtils、Outer.Inner）で呼ぶ static メソッドだけを読む。変数は除く
+            // 型の名前（SqlUtils、com.example.SqlUtils、Outer.Inner）で呼ぶ static メソッドだけを読む。変数は除く。
+            // 変数でない名前は小文字で始まってもクラスの名前（JeecgBoot の oConvertUtils）かもしれない
             String text = scope.get().toString();
-            boolean typeName = (scope.get() instanceof NameExpr || scope.get() instanceof FieldAccessExpr)
-                    && Character.isUpperCase(text.charAt(text.lastIndexOf('.') + 1))
-                    && !(scope.get() instanceof NameExpr n && isVariable(n.getNameAsString(), ctx));
+            boolean typeName = scope.get() instanceof NameExpr n ? !isVariable(n.getNameAsString(), ctx)
+                    : scope.get() instanceof FieldAccessExpr && Character.isUpperCase(text.charAt(text.lastIndexOf('.') + 1));
             if (typeName) {
                 resolveType(text, ctx).ifPresent(t -> addWithParents(t, out));
             }
@@ -877,7 +879,60 @@ final class ExprEvaluator {
         String resolved = imports.resolve(last, n -> sources.hasTypeFile(packageOf(n), last));
         String single = imports.single(last);
         String preferPackage = resolved != null ? packageOf(resolved) : single != null ? packageOf(single) : pkg;
-        return sources.findType(last, preferPackage);
+        Optional<JavaSources.TypeLocation> found = sources.findType(last, preferPackage);
+        return found.isPresent() ? found : inheritedMemberType(last, ctx);
+    }
+
+    /** 親クラスの入れ子のクラスを探している途中か。親クラスの名前を解決する処理から、もう一度探し始めないようにする */
+    private boolean findingInherited;
+
+    /**
+     * 親クラスやインターフェースで宣言した入れ子のクラスを、子クラスや入れ子のクラスから名前だけで書いたもの
+     * （BaseDao を継承したクラスの Cols.NAME の Cols）。Java と同じく、書いたクラスと外側のクラスの親を順に探す
+     */
+    private Optional<JavaSources.TypeLocation> inheritedMemberType(String name, Ctx ctx) {
+        if (findingInherited || ctx.unit() == null || ctx.type() == null) {
+            return Optional.empty();
+        }
+        findingInherited = true;
+        try {
+            for (Node n = ctx.type(); n != null; n = n.getParentNode().orElse(null)) {
+                if (!(n instanceof ClassOrInterfaceDeclaration c)) {
+                    continue;
+                }
+                Deque<JavaSources.TypeLocation> up = new ArrayDeque<>();
+                List<TypeDeclaration<?>> seen = new ArrayList<>();
+                addSupers(new JavaSources.TypeLocation(null, ctx.unit(), c), up);
+                for (int i = 0; !up.isEmpty() && i < 50; i++) {
+                    JavaSources.TypeLocation s = up.poll();
+                    if (seen.stream().anyMatch(t -> t == s.type())) {
+                        continue;
+                    }
+                    seen.add(s.type());
+                    for (var member : s.type().getMembers()) {
+                        if (member instanceof TypeDeclaration<?> t && t.getNameAsString().equals(name)) {
+                            return sources.locate(s.unit(), t);
+                        }
+                    }
+                    addSupers(s, up);
+                }
+            }
+            return Optional.empty();
+        } finally {
+            findingInherited = false;
+        }
+    }
+
+    /** クラスが extends と implements に書いた型を、見つかったものだけ足す */
+    private void addSupers(JavaSources.TypeLocation t, Deque<JavaSources.TypeLocation> out) {
+        if (!(t.type() instanceof ClassOrInterfaceDeclaration c)) {
+            return;
+        }
+        List<com.github.javaparser.ast.type.ClassOrInterfaceType> supers = new ArrayList<>(c.getExtendedTypes());
+        supers.addAll(c.getImplementedTypes());
+        for (var s : supers) {
+            resolveType(s.getNameWithScope(), new Ctx(t.unit(), c, null)).ifPresent(out::add);
+        }
     }
 
     private static String packageOf(String typeName) {

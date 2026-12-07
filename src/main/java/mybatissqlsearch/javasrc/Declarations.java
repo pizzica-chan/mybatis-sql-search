@@ -265,7 +265,12 @@ final class Declarations {
                     }
                 }
                 if (n instanceof CatchClause c && c.getParameter().getNameAsString().equals(name)) {
-                    return new Found(UNKNOWN, false);
+                    // catch (A | B e) の e から呼べるのは、A と B に共通の親クラスのメソッドだけなので、A の型にする
+                    Type t = c.getParameter().getType();
+                    if (t instanceof com.github.javaparser.ast.type.UnionType u && !u.getElements().isEmpty()) {
+                        t = u.getElements().get(0);
+                    }
+                    return new Found(typeName(t), false);
                 }
                 if (n instanceof CallableDeclaration || n instanceof LambdaExpr || n instanceof InitializerDeclaration) {
                     String t = cache.computeIfAbsent(n, this::locals).get(name);

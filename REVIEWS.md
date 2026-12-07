@@ -461,3 +461,16 @@
 - モデル: claude-opus-5-5（エフォート: 不明）
 - 結果: 指摘 1 件。直した（この記録と同じコミット）。Symbol Solver だけが mapper の呼び出しと解いた所（いまの作りの漏れの候補）は、6 本とも 0 か所だった
   - 親クラスの型引数に mapper を書いたクラス（`ServiceImpl<SysDictMapper, SysDict>`）で、クラスの名前から static メソッドを呼ぶ所（JeecgBoot の `ResourceUtil.queryManyDictByKeys(...)`）を、型引数の mapper の呼び出しにしていた。宣言の見えない名前を親クラスのフィールドかもしれないとして扱い、型引数の mapper に同じ id の文があれば、その文を呼ぶものとしていたため。import などからクラスの名前と分かる名前は、親クラスのフィールドに見つからなければ、型引数の mapper の呼び出しにしないようにした
+
+## 2026-12-07 Symbol Solver を使った呼び出しの木の突き合わせ
+
+- 観点: 技術的な正しさ（呼び出しの木の漏れ）、横展開（呼び出し元の検索、Provider の SQL、${...} の値の読み方）、日本語の表記
+- 範囲: 公開されている 5 本のプロジェクト（RuoYi、RuoYi-Vue、mall、JeecgBoot、jpetstore-6）の、テストを除く Java のソースのメソッドの呼び出し。JavaParser の Symbol Solver が呼び出し先をプロジェクトのメソッドと解いた呼び出しごとに、呼び出しの木にその行の辺があるかを確かめた。Symbol Solver が解けない呼び出し（依存ライブラリの型を通るもの、Lombok の getter など）は対象外。ruoyi-vue-pro は Symbol Solver の実行に時間がかかるので対象外（直す前と後で、消えた辺が無いことだけを確かめた）
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 6 件。5 件を直した（この記録と同じコミット）。1 件は直さない（理由: 下に書く）。直したあと、呼び出しの木に無い辺は、jpetstore-6 で 6 か所、RuoYi で 6 か所、RuoYi-Vue で 5 か所、mall で 0 か所、JeecgBoot で 2 か所になり、どれも直さない 1 件にあたる。直す前は JeecgBoot だけで 915 か所あった。6 本と試験用のフォルダで、直す前にあった辺はどれも残った
+  - 同じ名前と同じ数の引数のオーバーロードは、片方の呼び出し元しか呼び出しの木に入れていなかった（jpetstore-6 の `Order.addLineItem(CartItem)` と `addLineItem(LineItem)`）。README には、引数の数が同じオーバーロードは区別しないと書いていた
+  - catch の引数からの呼び出しが呼び出しの木に入っていなかった（RuoYi の `catch (CaptchaException e) { e.getMessage(); }`）。catch の引数の型を、いつも分からないものとしていたため
+  - 小文字で始まるクラスの名前（JeecgBoot の `oConvertUtils`）から呼ぶ static メソッドが、呼び出しの木に入っていなかった。JeecgBoot の 915 か所のほとんどがこれにあたる。宣言の無い小文字の名前を、親クラスのフィールドとして扱っていたため。呼び出し元の検索、Provider の SQL、`${...}` の値でも、大文字で始まる名前しかクラスの名前として読んでいなかったので、合わせて直した
+  - enum の定数の引数に書いた呼び出し（JeecgBoot に入っている xxl-job の `DO_NOTHING(I18nUtil.getString("..."))`）と、enum の中で enum の名前を付けずに書いた定数からの呼び出し（`MINISTER.getName()`）が、呼び出しの木に入っていなかった
+  - 親クラスで宣言した入れ子のクラスを子クラスで名前だけで書いたもの（JeecgBoot の `QueryTable`）からの呼び出しが、呼び出しの木に入っていなかった。`${...}` の値でも、そのクラスの定数（`Cols.NAME`）の値を読めていなかったので、合わせて直した
+  - メソッドが返すリストや配列の要素を受け取るラムダの引数（RuoYi の `user.getRoles().forEach(role -> ...)`）と、`Map.Entry` の `getValue()` の型は決まらない。5 本では、呼んでいるのがエンティティの getter だけで、SQL の経路に関係しないので、直さない

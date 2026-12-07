@@ -501,6 +501,14 @@ public final class CallGraph {
                         create.getArguments().size());
             }
         }
+        // enum の定数はその enum のコンストラクターを呼ぶ
+        for (EnumDeclaration e : unit.findAll(EnumDeclaration.class)) {
+            String type = e.getFullyQualifiedName().orElse(null);
+            for (EnumConstantDeclaration c : type == null ? List.<EnumConstantDeclaration>of() : e.getEntries()) {
+                addCall(raw, ids, ctx, projectNames, c.getName(), new Recv(Receiver.TYPE, type, null), CONSTRUCTOR,
+                        c.getArguments().size());
+            }
+        }
         if (!lambdaFieldNames.isEmpty()) {
             addLambdaFieldReferences(unit, ids, declarations);
         }
@@ -867,7 +875,7 @@ public final class CallGraph {
             base = base.inner();
         }
         if (base.kind() == Receiver.TYPE && !mentionsProjectType(base.name(), projectNames)
-                && !isClassTypeVar(owner, base.name())) {
+                && !isClassTypeVar(owner, base.name()) && !isOwnEnumConstant(owner, base.name())) {
             return;
         }
         // super.m() と、コンストラクターの呼び出しは、子クラスで上書きしたメソッドを呼ばない
@@ -943,7 +951,19 @@ public final class CallGraph {
                 }
             }
         }
-        if (t instanceof EnumDeclaration e) {
+        if (t instanceof EnumDeclaration e && !e.getEntries().isEmpty()) {
+            // enum の定数を作るところ（DO_NOTHING(I18nUtil.getString("..."))）。定数の引数の呼び出しと、定数を作る
+            // コンストラクターの呼び出しは、クラスの static の初期化で動く。定数をまとめて 1 つのメソッドにする
+            int first = e.getEntries().getFirst().get().getBegin().map(p -> p.line).orElse(0);
+            int last = e.getEntries().getLast().get().getEnd().map(p -> p.line).orElse(first);
+            Method init = new Method(methods.size(), fqn, simple, STATIC_INIT, 1, false, file, relative, first, last, null,
+                    false);
+            methods.add(init);
+            info.methods.computeIfAbsent(STATIC_INIT, k -> new ArrayList<>()).add(init.id());
+            methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(init);
+            for (EnumConstantDeclaration c : e.getEntries()) {
+                ids.put(c, init.id());
+            }
             for (EnumConstantDeclaration c : e.getEntries()) {
                 for (BodyDeclaration<?> member : c.getClassBody()) {
                     if (!(member instanceof MethodDeclaration md)) {
@@ -984,6 +1004,17 @@ public final class CallGraph {
         for (String t = type; t != null; t = enclosingType(t)) {
             TypeInfo info = types.get(t);
             if (info != null && info.typeParams.contains(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** enum の中や入れ子のクラスから、enum の名前を付けずに書いた定数（MINISTER.getName() の MINISTER）か */
+    private boolean isOwnEnumConstant(String type, String name) {
+        for (String t = type; t != null; t = enclosingType(t)) {
+            TypeInfo info = types.get(t);
+            if (info != null && info.enumConstants.contains(name)) {
                 return true;
             }
         }
@@ -1482,12 +1513,31 @@ public final class CallGraph {
                             break;
                         }
                     }
+                    // enum の中や入れ子のクラスから、enum の名前を付けずに書いた定数（MINISTER.getName()）は、その enum の型
+                    for (String o = owner; o != null && targets.isEmpty(); o = enclosingType(o)) {
+                        if (types.get(o).enumConstants.contains(recv.name())) {
+                            targets.add(o);
+                        }
+                    }
+                    if (targets.isEmpty()) {
+                        String inherited = inheritedMemberType(owner, recv.name());
+                        if (inherited != null) {
+                            targets.add(inherited);
+                        }
+                    }
                 }
             }
             case FIELD -> {
                 // 親クラスのフィールドか、入れ子のクラスから使う外側のクラスのフィールド
                 for (String o = owner; o != null && targets.isEmpty(); o = enclosingType(o)) {
                     targets.addAll(fieldType(o, recv.name(), 0, o));
+                }
+                if (targets.isEmpty() && !recv.name().isEmpty()) {
+                    // フィールドが無ければ、Java と同じくクラスの名前として読む（JeecgBoot の小文字で始まる oConvertUtils）
+                    String type = resolveType(recv.name(), ctx);
+                    if (type != null) {
+                        targets.add(type);
+                    }
                 }
                 if (targets.isEmpty() && !recv.name().isEmpty()) {
                     // 親クラスがフォルダの外にあって宣言が見えないときは、userService のような名前から型を推定する
@@ -2183,8 +2233,16 @@ public final class CallGraph {
         Set<Integer> impls = new HashSet<>();
         for (String t : runtimeTypes) {
             int impl = implementationOf(t, m.name(), m.params());
-            if (impl >= 0) {
-                impls.add(impl);
+            if (impl < 0) {
+                continue;
+            }
+            // 同じ数の引数のオーバーロード（addLineItem(CartItem) と addLineItem(LineItem)）は区別しないので、
+            // 動くメソッドを宣言したクラスの、同じ名前と同じ数の引数のメソッドをすべて動くものとする
+            TypeInfo info = types.get(methods.get(impl).type());
+            for (int id : info == null ? List.of(impl) : info.methods.getOrDefault(m.name(), List.of(impl))) {
+                if (methods.get(id).params() == m.params()) {
+                    impls.add(id);
+                }
             }
         }
         return impls;
@@ -2316,6 +2374,28 @@ public final class CallGraph {
     private List<String> supersOf(String type) {
         TypeInfo info = types.get(type);
         return info == null ? List.of() : info.supers;
+    }
+
+    /**
+     * 親クラスやインターフェースで宣言した入れ子のクラスを、子クラスや入れ子のクラスから名前だけで書いたもの
+     * （AbstractQueryBlackListHandler を継承したクラスの QueryTable）。Java と同じく、自分と外側のクラスの親を順に探す。無ければ null
+     */
+    private String inheritedMemberType(String owner, String name) {
+        for (String o = owner; o != null; o = enclosingType(o)) {
+            Set<String> seen = new HashSet<>();
+            Deque<String> up = new ArrayDeque<>(supersOf(o));
+            while (!up.isEmpty()) {
+                String s = up.poll();
+                if (!seen.add(s)) {
+                    continue;
+                }
+                if (types.containsKey(s + "." + name)) {
+                    return s + "." + name;
+                }
+                up.addAll(supersOf(s));
+            }
+        }
+        return null;
     }
 
     private boolean overrides(String type, Method m) {
