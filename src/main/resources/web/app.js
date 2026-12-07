@@ -2831,6 +2831,7 @@ function renderSource(r, h) {
   const uses = h.word ? wordUses(r, h.word.name) : [];
   code.replaceChildren(buildCodeLines(r.text, r.tokens, uses.map((u) => [u.s, u.e]), 1));
   const lines = code.querySelectorAll('.line');
+  markStatementCalls(r, lines);
   const target = lines[h.line - 1];
   if (target) target.classList.add('target');
   hideTip();
@@ -2838,12 +2839,136 @@ function renderSource(r, h) {
     for (const m of lines[h.word.line - 1]?.querySelectorAll('mark') || []) m.classList.add('current');
   }
   renderWordPanel(r, h, uses);
+  renderOutline(r);
   code.scrollLeft = 0;
   if (h.scrollTop !== null) code.scrollTop = h.scrollTop;
   else if (target) target.scrollIntoView({ block: 'center' });
   else code.scrollTop = 0;
+  updateOutline();
   // ファイルの一覧をキーボードでたどっているときは、フォーカスを一覧に残す
   if (!$('file-tree').contains(document.activeElement)) code.focus({ preventScroll: true });
+}
+
+/** 文（mapper のメソッド）を呼んでいる行の番号に印を付け、押すとその文を表示できるようにする */
+function markStatementCalls(r, lines) {
+  const byLine = new Map();
+  for (const c of r.statementCalls || []) {
+    if (!byLine.has(c.line)) byLine.set(c.line, []);
+    byLine.get(c.line).push(c.label);
+  }
+  for (const [line, labels] of byLine) {
+    const lineEl = lines[line - 1];
+    if (!lineEl) continue;
+    lineEl.classList.add('stmt-call');
+    lineEl.querySelector('.ln').setAttribute('data-tip',
+      `この行で ${labels.join('、')} を呼んでいます。行番号を押すと、「SQL」のタブに表示します。`);
+  }
+}
+
+/** line 行で呼んでいる文を「SQL」のタブに表示する。文が 2 つ以上なら、選ぶメニューを x, y に出す */
+function openStatementCall(line, x, y) {
+  const calls = (ui.src.statementCalls || []).filter((c) => c.line === line);
+  if (calls.length === 1) openStatement(calls[0].idx);
+  else if (calls.length > 1) {
+    openMenu({
+      title: `${line} 行で呼んでいる文`,
+      items: calls.map((c) => ({ label: c.label, run: () => openStatement(c.idx) })),
+    }, x, y);
+  }
+}
+
+/**
+ * ソースのメソッド（Java）か文（XML の select や sql）の一覧。label、名前を書いた行 line、前の Javadoc や
+ * アノテーションを含めた始めの行 head、終わりの行 end。
+ * Java は宣言の色（jd）を付けた名前のうち、引数のあとに本体の波かっこか「;」が続くもの
+ */
+function sourceOutline(r) {
+  if (r.outline) return r.outline;
+  const out = [];
+  if (r.lang === 'java') {
+    const { events, blocks } = brackets(r);
+    const blockAt = new Map(blocks.map((b) => [b[0], b]));
+    let ei = 0;
+    for (const t of r.tokens) {
+      if (t.c !== 'jd') continue;
+      while (ei < events.length && events[ei][0] < t.e) ei++;
+      if (ei >= events.length || events[ei][1] !== '(') continue;
+      let depth = 0;
+      let close = -1;
+      for (let j = ei; j < events.length; j++) {
+        const ch = events[j][1];
+        if (ch === '(') depth++;
+        else if (ch === ')' && --depth === 0) { close = events[j][0]; break; }
+      }
+      if (close < 0) continue;
+      // throws を飛ばして、本体の { か、本体の無い宣言の ; を探す
+      let p = close + 1;
+      while (p < r.text.length && p < close + 400 && r.text[p] !== '{' && r.text[p] !== ';') p++;
+      const block = blockAt.get(p);
+      if (r.text[p] !== ';' && !block) continue;
+      const params = r.text.slice(events[ei][0] + 1, close).replace(/\s+/g, ' ').trim();
+      const name = r.text.slice(t.s, t.e);
+      const label = `${name}(${params.length > 40 ? params.slice(0, 40) + '…' : params})`;
+      const line = lineOf(r, t.s);
+      // 宣言の前の Javadoc、コメント、アノテーションの行も、そのメソッドの所とする
+      let head = line;
+      while (head > 1 && /^\s*(?:@|\/\/|\/\*|\*)/.test(sourceLineText(r, head - 1))) head--;
+      out.push({ label, line, head, end: lineOf(r, block ? block[1] : p) });
+    }
+  } else if (r.lang === 'xml') {
+    const re = /<(select|insert|update|delete|sql|resultMap)\b[^>]*?\bid\s*=\s*["']([^"']+)["'][^>]*?(\/?)>/g;
+    for (const m of r.text.matchAll(re)) {
+      const close = m[3] ? -1 : r.text.indexOf(`</${m[1]}>`, m.index);
+      const line = lineOf(r, m.index);
+      out.push({ label: `${m[1]} ${m[2]}`, line, head: line, end: lineOf(r, close >= 0 ? close : m.index + m[0].length) });
+    }
+  }
+  r.outline = out;
+  return out;
+}
+
+/** ツールバーのメソッドの一覧を作り直す */
+function renderOutline(r) {
+  const sel = $('source-outline');
+  const items = sourceOutline(r);
+  sel.hidden = !items.length;
+  const what = r.lang === 'xml' ? '文' : 'メソッド';
+  sel.setAttribute('aria-label', `${what}に移る`);
+  sel.dataset.tip = `いま表示している${what}です。選ぶと、その${what}に移ります。`;
+  sel.replaceChildren(
+    el('option', { value: '', disabled: '', text: `（${what}の外）` }),
+    ...items.map((it, i) => el('option', { value: String(i), text: `${it.label}　${it.line} 行` })));
+}
+
+/** r の line 行（1 から）の文字 */
+function sourceLineText(r, line) {
+  const end = line < r.lineStarts.length ? r.lineStarts[line] - 1 : r.text.length;
+  return r.text.slice(r.lineStarts[line - 1], end);
+}
+
+/**
+ * 表示している所を含む、いちばん内側のメソッドを、メソッドの一覧で選ぶ。表示している所は、移った行（印を付けた行）が
+ * 欄に見えていればその行、見えていなければ欄のいちばん上の行
+ */
+function updateOutline() {
+  const sel = $('source-outline');
+  if (sel.hidden || !ui.src || ui.pane !== 'source') return;
+  const code = $('source-code');
+  const rect = code.getBoundingClientRect();
+  const target = code.querySelector('.line.target');
+  const tr = target && target.getBoundingClientRect();
+  let lineEl = tr && tr.top >= rect.top && tr.bottom <= rect.bottom ? target : null;
+  if (!lineEl) {
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 12);
+    lineEl = hit && code.contains(hit) ? hit.closest('.line') : null;
+  }
+  if (!lineEl) return;
+  const line = Number(lineEl.querySelector('.ln').textContent);
+  let best = -1;
+  sourceOutline(ui.src).forEach((it, i) => {
+    if (it.head <= line && line <= it.end) best = i;
+  });
+  sel.value = best >= 0 ? String(best) : '';
 }
 
 /** offset の文字がある行の番号（1 から） */
@@ -2931,8 +3056,7 @@ function renderWordPanel(r, h, uses) {
 function loadDefinitions(h) {
   if (!h.defs || h.defs.generation !== ui.generation) {
     const { name, line } = h.word;
-    const promise = api('definition', { gen: ui.generation, path: h.path, atLine: line, name })
-      .then((r) => r.definitions);
+    const promise = api('definition', { gen: ui.generation, path: h.path, atLine: line, name });
     h.defs = { generation: ui.generation, promise };
     promise.catch(() => { if (h.defs && h.defs.promise === promise) h.defs = null; });
   }
@@ -2945,17 +3069,23 @@ async function renderDefinitions(h, jump = false) {
   const word = h.word;
   const { name, line } = word;
   list.replaceChildren(el('li', { class: 'muted', text: '探しています…' }));
-  let defs;
+  let res;
   try {
-    defs = await loadDefinitions(h);
+    res = await loadDefinitions(h);
   } catch (e) {
     if (ui.srcHist[ui.srcPos] === h && h.word === word) {
+      $('word-defs-title').textContent = '定義';
+      list.closest('.word-cols').classList.remove('declared');
       list.replaceChildren(el('li', { class: 'muted', text: e.status === 409 ? '読み込み直したので、選び直してください。' : e.message }));
     }
     return;
   }
   // 探しているあいだに、ほかの場所に移ったか、ほかの語を選んだ
   if (ui.srcHist[ui.srcPos] !== h || h.word !== word) return;
+  const defs = res.definitions;
+  const callers = res.callers || [];
+  $('word-defs-title').textContent = res.declared ? 'このメソッドの文、親と子のメソッド、呼び出し元' : '定義';
+  list.closest('.word-cols').classList.toggle('declared', !!res.declared);
   const decls = ui.src ? wordUses(ui.src, name).filter((u) => u.kind === 'decl' && u.line !== line) : [];
   const items = defs.map((d) => {
     if (d.kind === 'statement') {
@@ -2972,10 +3102,34 @@ async function renderDefinitions(h, jump = false) {
         type: 'button', class: 'word-def', onclick: () => showSource({ path: d.path, line: d.line }), title: `${d.path}:${d.line}`,
         act: { kind: 'loc', path: d.path, line: d.line, click: 'show' },
       },
-        el('span', { class: 'def-kind', text: d.kind === 'type' ? '型' : 'メソッド' }),
+        el('span', { class: 'def-kind', text: DEF_KIND_LABEL[d.kind] || 'メソッド', title: DEF_KIND_TIP[d.kind] || '' }),
         el('span', { class: 'mono', text: d.label }),
         el('span', { class: 'muted def-path', text: `${d.path.split('/').pop()}:${d.line}` })));
   });
+  if (res.declared) {
+    const shownRelated = defs.filter((d) => d.kind === 'super' || d.kind === 'override').length;
+    if (res.relatedCount > shownRelated) {
+      items.push(el('li', { class: 'muted', text: `親と子のメソッドがほかに ${res.relatedCount - shownRelated} 個あります（${shownRelated} 個まで表示します）。` }));
+    }
+    items.push(el('li', { class: 'word-sub', text: `呼び出し元（${res.callerCount}）` }));
+    for (const c of callers) {
+      items.push(el('li', {},
+        el('button', {
+          type: 'button', class: 'word-def', onclick: () => showSource({ path: c.path, line: c.line }), title: `${c.path}:${c.line}`,
+          act: { kind: 'loc', path: c.path, line: c.line, click: 'show' },
+        },
+          el('span', { class: 'mono', text: c.label }),
+          c.alternatives > 1 ? el('span', {
+            class: 'def-alt', text: '候補',
+            title: `インターフェースや親クラスの型の変数からの呼び出しです。動くメソッドの候補が ${c.alternatives} 個あり、このメソッドが動くとは限りません。`,
+          }) : null,
+          el('span', { class: 'muted def-path', text: `${c.path.split('/').pop()}:${c.line}` }))));
+    }
+    if (!callers.length) items.push(el('li', { class: 'muted', text: '呼び出し元は見つかりません。' }));
+    else if (res.callerCount > callers.length) {
+      items.push(el('li', { class: 'muted', text: `ほかに ${res.callerCount - callers.length} 件あります（${callers.length} 件まで表示します）。` }));
+    }
+  }
   if (!items.length) {
     items.push(el('li', {
       class: 'muted',
@@ -2988,12 +3142,27 @@ async function renderDefinitions(h, jump = false) {
   if (!jump) return;
   const stmts = defs.filter((d) => d.kind === 'statement');
   const others = defs.filter((d) => d.kind !== 'statement');
+  if (res.declared) {
+    // 宣言の名前では、文が 1 つならその文、ほかに候補が 1 つだけならそこへ移る
+    const places = [...others, ...callers];
+    if (stmts.length === 1) openStatement(stmts[0].idx);
+    else if (!stmts.length && places.length === 1) showSource({ path: places[0].path, line: places[0].line });
+    else if (stmts.length || places.length) toast('下の一覧から選んでください。');
+    else toast(`「${name}」の呼び出し元は見つかりません。`, true);
+    return;
+  }
   if (stmts.length === 1) openStatement(stmts[0].idx);
   else if (others.length === 1) showSource({ path: others[0].path, line: others[0].line });
   else if (defs.length > 1) toast(`定義の候補が ${defs.length} 個あります。下の一覧から選んでください。`);
   else if (decls.length) gotoSourceLine(nearestDecl(ui.src, decls, name, line).line, h.word);
   else toast(`「${name}」の定義は見つかりません。`, true);
 }
+
+const DEF_KIND_LABEL = { type: '型', method: 'メソッド', super: '親', override: '子' };
+const DEF_KIND_TIP = {
+  super: '親クラスかインターフェースの、このメソッドが上書きしたメソッドです。',
+  override: '子クラスや実装したクラスの、このメソッドを上書きしたメソッドです。',
+};
 
 /**
  * line 行の name から見える宣言のうち、いちばん内側のブロックのもの（引数やローカル変数は、フィールドより優先）。
@@ -3078,6 +3247,11 @@ function sourceClick(e) {
   if (!ui.src || e.button !== 0) return;
   const sel = window.getSelection();
   if (sel && !sel.isCollapsed) return;
+  const ln = e.target.closest && e.target.closest('.line.stmt-call > .ln');
+  if (ln) {
+    openStatementCall(Number(ln.textContent), e.clientX, e.clientY);
+    return;
+  }
   const word = wordAtPoint(e.clientX, e.clientY);
   if (!word) return;
   selectWord(word, e.ctrlKey || e.metaKey);
@@ -3444,12 +3618,15 @@ function folderMenu(a) {
 /** ソースのタブのコードの語 */
 function wordMenu(a) {
   const word = { name: a.name, line: a.line };
+  const calls = ui.src && ui.src.path === a.path ? (ui.src.statementCalls || []).filter((c) => c.line === a.line) : [];
   return {
     title: `「${a.name}」（${a.line} 行）`,
     items: [
       { id: 'mark', label: 'この語に色を付けて、出てくる行を並べる', run: () => selectWord(word, false) },
       { label: '定義に移る', key: 'Ctrl+クリック', run: () => selectWord(word, true) },
       { label: 'エディタで、この行を開く', run: () => openInEditor({ path: a.path, line: a.line }) },
+      ...(calls.length ? [SEP] : []),
+      ...calls.map((c) => ({ label: `この行で呼んでいる ${c.label} の SQL を表示する`, run: () => openStatement(c.idx) })),
       SEP,
       { label: 'この語を含む文を検索する', ex: a.name, run: () => addTerm(a.name) },
       { label: 'この語をコピー', run: () => copyText(a.name, '語') },
@@ -3893,11 +4070,15 @@ function buildCodeLines(text, tokens, ranges, firstLine) {
   const frag = document.createDocumentFragment();
   let lineNo = firstLine;
   let lc = null;
-  const newLine = () => {
+  // start は行の頭の文字の位置。行の字下げの幅を --ind に入れ、折り返した続きをその幅に合わせる（app.css）
+  const newLine = (start) => {
     lc = el('span', { class: 'lc' });
+    let width = 0;
+    for (let i = start; i < text.length && (text[i] === ' ' || text[i] === '\t'); i++) width += text[i] === '\t' ? 8 : 1;
+    if (width) lc.style.setProperty('--ind', `${width}ch`);
     frag.append(el('div', { class: 'line' }, el('span', { class: 'ln', text: String(lineNo++) }), lc));
   };
-  newLine();
+  newLine(0);
   let ri = 0;
   const started = new Set();
   const emit = (s, e, cls, rangeIdx) => {
@@ -3920,7 +4101,7 @@ function buildCodeLines(text, tokens, ranges, firstLine) {
         lc.append(node);
       }
       if (end < e) {
-        newLine();
+        newLine(end + 1);
         pos = end + 1;
       } else {
         pos = end;
@@ -4468,6 +4649,31 @@ function setResultsWide(wide) {
     : '一覧の欄を広げます。影響範囲の経路や表が折り返さずに読めます。右の欄は狭くなります。';
 }
 
+/** ソースのタブの下の欄（語の欄）の高さを、上の縁のドラッグで変える。高さはソースのタブに対する割合で覚える */
+function initWordResize() {
+  const handle = $('word-resize');
+  const pane = $('source-pane');
+  const saved = localStorage.getItem('wordPanelHeight');
+  if (saved) pane.style.setProperty('--word-h', saved);
+  handle.addEventListener('pointerdown', (ev) => {
+    ev.preventDefault();
+    handle.setPointerCapture(ev.pointerId);
+    handle.classList.add('dragging');
+    const box = pane.getBoundingClientRect();
+    const move = (e) => {
+      const pct = Math.max(15, Math.min(85, ((box.bottom - e.clientY) / box.height) * 100));
+      pane.style.setProperty('--word-h', pct.toFixed(1) + '%');
+    };
+    const up = () => {
+      handle.classList.remove('dragging');
+      handle.removeEventListener('pointermove', move);
+      localStorage.setItem('wordPanelHeight', pane.style.getPropertyValue('--word-h'));
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up, { once: true });
+  });
+}
+
 function initSplitter() {
   const splitter = $('splitter');
   const root = document.documentElement;
@@ -4620,6 +4826,14 @@ function bindEvents() {
   $('source-back').addEventListener('click', () => moveSourceHistory(-1));
   $('source-forward').addEventListener('click', () => moveSourceHistory(1));
   $('source-code').addEventListener('click', sourceClick);
+  let outlineFrame = 0;
+  $('source-code').addEventListener('scroll', () => {
+    if (!outlineFrame) outlineFrame = requestAnimationFrame(() => { outlineFrame = 0; updateOutline(); });
+  });
+  $('source-outline').addEventListener('change', () => {
+    const it = ui.src && sourceOutline(ui.src)[Number($('source-outline').value)];
+    if (it) gotoSourceLine(it.line);
+  });
   $('word-close').addEventListener('click', clearWord);
   // 「大きく表示」のボタンもタブの並びにあるので、data-pane のあるボタンだけをタブにする
   for (const b of $('pane-tabs').querySelectorAll('button[data-pane]')) {
@@ -4657,6 +4871,7 @@ async function init() {
   $('impact-tests').checked = localStorage.getItem('impactTests') === '1';
   bindEvents();
   initSplitter();
+  initWordResize();
   initFilesPane();
   initTips();
   initContextMenu();

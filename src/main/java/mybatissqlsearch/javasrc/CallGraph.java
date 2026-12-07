@@ -295,6 +295,8 @@ public final class CallGraph {
     /** 読んでいるファイルの、フィールドの初期値からラムダを入れたフィールドへの呼び出し */
     private final List<Call> lambdaInitCalls = new ArrayList<>();
     private final Map<Path, List<Method>> methodsByFile = new HashMap<>();
+    /** メソッドの名前を書いた行（アノテーションの行ではなく、宣言の名前の行）。ソースのタブで宣言を押したときに使う */
+    private final Map<Integer, Integer> nameLines = new HashMap<>();
     private final Map<Integer, HttpMapping> httpMappings = new HashMap<>();
     private final Map<Integer, List<CallSite>> callersCache = new ConcurrentHashMap<>();
     private final List<BeanFactory> beanFactories = new ArrayList<>();
@@ -458,6 +460,7 @@ public final class CallGraph {
                     httpMappings.put(m.id(), mapping);
                 }
                 ids.put(cd, m.id());
+                nameLines.put(m.id(), cd.getName().getBegin().map(p -> p.line).orElse(line));
                 if (cd instanceof MethodDeclaration md) {
                     String rt = Declarations.typeName(md.getType());
                     if (!rt.isEmpty()) {
@@ -977,6 +980,7 @@ public final class CallGraph {
                             relative, line, end, null, md.isPrivate());
                     methods.add(m);
                     ids.put(md, m.id());
+                    nameLines.put(m.id(), md.getName().getBegin().map(p -> p.line).orElse(line));
                     constantBodyMethods.add(m.id());
                     info.methods.computeIfAbsent(md.getNameAsString(), k -> new ArrayList<>()).add(m.id());
                     methodsByFile.computeIfAbsent(file, k -> new ArrayList<>()).add(m);
@@ -2007,6 +2011,7 @@ public final class CallGraph {
 
     /**
      * 名前の定義の候補。kind は method（メソッドやコンストラクター）か type（クラスやインターフェース）。
+     * {@link #relatedOf} では super か override。
      * label は「クラス.メソッド」かクラスのパッケージ付きの名前、type はメソッドのクラスのパッケージ付きの名前
      */
     public record Definition(String kind, String label, String type, String name, Path file, String relativePath,
@@ -2064,9 +2069,60 @@ public final class CallGraph {
     }
 
     private static void addMethod(Map<String, Definition> out, Method m) {
-        String label = m.displayName();
-        out.putIfAbsent("method:" + m.id(), new Definition("method", label, m.type(),
-                m.name(), m.file(), m.relativePath(), m.line()));
+        out.putIfAbsent("method:" + m.id(), definition("method", m));
+    }
+
+    /**
+     * file の line 行に名前を書いて宣言した、name という名前のメソッドかコンストラクター（name はクラスの名前）。
+     * その行が宣言でなければ null
+     */
+    public Method declarationAt(Path file, int line, String name) {
+        for (Method m : methodsByFile.getOrDefault(file, List.of())) {
+            String shown = m.name().equals(CONSTRUCTOR)
+                    ? m.simpleType().substring(m.simpleType().lastIndexOf('.') + 1) : m.name();
+            if (shown.equals(name) && nameLines.getOrDefault(m.id(), -1) == line) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 宣言したメソッド m の親と子のメソッド。kind は super（親クラスやインターフェースの、上書きされたメソッド）か
+     * override（子クラスの、m を上書きしたメソッド）。どちらも引数の数が同じものだけを並べる。数は打ち切らない
+     */
+    public List<Definition> relatedOf(Method m) {
+        Map<String, Definition> out = new LinkedHashMap<>();
+        if (m.name().equals(CONSTRUCTOR) || m.name().equals(STATIC_INIT) || m.privateMethod()) {
+            return List.of();
+        }
+        Deque<String> up = new ArrayDeque<>(supersOf(m.type()));
+        Set<String> seen = new HashSet<>();
+        while (!up.isEmpty()) {
+            String t = up.poll();
+            if (!seen.add(t)) {
+                continue;
+            }
+            TypeInfo info = types.get(t);
+            if (info == null) {
+                continue;
+            }
+            for (int id : info.methods.getOrDefault(m.name(), List.of())) {
+                Method p = methods.get(id);
+                if (p.params() == m.params() && !p.privateMethod()) {
+                    out.putIfAbsent("super:" + id, definition("super", p));
+                }
+            }
+            up.addAll(info.supers);
+        }
+        for (Method o : overridesOf(m)) {
+            out.putIfAbsent("override:" + o.id(), definition("override", o));
+        }
+        return List.copyOf(out.values());
+    }
+
+    private static Definition definition(String kind, Method m) {
+        return new Definition(kind, m.displayName(), m.type(), m.name(), m.file(), m.relativePath(), m.line());
     }
 
     /** 型 type に宣言した name のメソッド。無ければ、親クラスやインターフェースをさかのぼって最初に見つかったもの */

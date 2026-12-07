@@ -568,6 +568,8 @@ button.linkish { border: 0; background: transparent; color: var(--accent); paddi
 .code .line.sep .ln { background: var(--panel-2); }
 .code .lc { white-space: pre; padding-right: 16px; }
 .code.wrap .lc { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 折り返した続きはその行の字下げ（--ind）より 2 文字だけ右から始める。1 行目は字下げの空白から始まる */
+.code.wrap .lc { padding-left: calc(var(--ind, 0ch) + 2ch); text-indent: calc(-1 * (var(--ind, 0ch) + 2ch)); }
 .code mark.current { background: var(--mark-current); color: #fff; }
 .k { color: var(--c-keyword); font-weight: 600; }
 .s { color: var(--c-string); }
@@ -739,19 +741,26 @@ button.count.clause { --type-color: var(--accent); }
 .source-dir { color: var(--muted); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .source-name { flex: none; font-weight: 600; }
 .source-toolbar > button:not(.icon-btn) { flex: none; font-size: 13px; padding: 2px 10px; }
+.source-outline { flex: 0 1 auto; min-width: 7em; max-width: 40%; font-family: var(--mono); font-size: 12px; padding: 1px 4px; }
 .word-panel {
   flex: none; display: flex; flex-direction: column; min-height: 0; container-type: inline-size;
   border-top: 1px solid var(--border); background: var(--panel); font-size: 13px;
 }
-.word-panel.open { height: 40%; min-height: 160px; }
+.word-panel.open { height: var(--word-h, 40%); min-height: 120px; max-height: calc(100% - 120px); }
+.word-resize { display: none; }
+.word-panel.open .word-resize { display: block; flex: none; height: 5px; margin-top: -3px; cursor: row-resize; }
+.word-resize:hover, .word-resize.dragging { background: var(--accent); }
 .word-hint { margin: 0; padding: 7px 14px; color: var(--muted); font-size: 12px; }
 .word-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .word-head { display: flex; align-items: center; gap: 8px; padding: 6px 14px 4px; }
 .word-head b { font-size: 14px; }
 .word-cols { display: grid; grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 6px 14px; flex: 1; min-height: 0; padding: 0 14px 8px; }
 .word-cols section:first-child .word-list { max-height: 6.6em; }
+/* 宣言を押して呼び出し元を並べたときは、狭い欄でも上下に半分ずつ使う */
+.word-cols.declared { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+.word-cols.declared section:first-child .word-list { max-height: none; }
 @container (min-width: 760px) {
-  .word-cols { grid-template-columns: 2fr 3fr; grid-template-rows: minmax(0, 1fr); }
+  .word-cols, .word-cols.declared { grid-template-columns: 2fr 3fr; grid-template-rows: minmax(0, 1fr); }
   .word-cols section:first-child .word-list { max-height: none; }
 }
 .word-cols section { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
@@ -773,10 +782,14 @@ button.count.clause { --type-color: var(--accent); }
 .word-def .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .word-def.stmt .def-kind { color: var(--accent); font-weight: 600; }
 .def-path { margin-left: auto; padding-left: 6px; white-space: nowrap; }
+.word-list li.word-sub { margin-top: 6px; padding: 2px 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.word-def .def-alt { flex: none; font-size: 11px; color: var(--warn); }
 .code .line.target { background: var(--select); }
 .code .line.target .ln { background: var(--select); box-shadow: inset -3px 0 0 var(--select-border); color: var(--text); }
 /* 呼び出しの流れで、文を直接呼んでいる行。上の段を呼ぶ行（.target）と見分けられるように、行番号の横の線の色を変える。1 段目の呼び出しの行にも引くので、.target より後ろに書く */
 .code .line.stmt-call .ln { box-shadow: inset -3px 0 0 var(--mark-current); color: var(--text); }
+/* ソースのタブでは、文を呼んでいる行の番号を押すと、その文を「SQL」のタブに表示する */
+#source-code .line.stmt-call .ln { cursor: pointer; text-decoration: underline dotted; }
 
 /* 条件を組み立てる */
 .dialog.builder { width: min(820px, 94vw); }

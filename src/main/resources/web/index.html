@@ -240,12 +240,14 @@
         <button type="button" id="source-back" class="icon-btn" disabled data-tip="前に表示した場所に戻ります（Alt+←）">◀ 戻る</button>
         <button type="button" id="source-forward" class="icon-btn" disabled data-tip="戻る前の場所に進みます（Alt+→）">進む ▶</button>
         <span id="source-title" class="mono source-title"></span>
+        <select id="source-outline" class="source-outline" hidden aria-label="メソッドに移る"></select>
         <span class="spacer"></span>
         <button type="button" id="source-open" data-tip="このファイルを設定で指定したエディタで開きます。エディタのコマンドを指定していれば、選んだ語の行か、移った行を開きます。">エディタで開く</button>
       </div>
       <div id="source-code" class="code" tabindex="0"></div>
       <div id="word-panel" class="word-panel">
-        <p id="word-hint" class="word-hint">語を押すと、ファイルの中の同じ語に色を付け、出てくる行と定義の候補をここに並べます。Ctrl を押しながら語を押すか、語を押してから F12 を押すと、定義に移ります。</p>
+        <div id="word-resize" class="word-resize" role="separator" aria-orientation="horizontal" title="ドラッグで高さを変える"></div>
+        <p id="word-hint" class="word-hint">語を押すと、ファイルの中の同じ語に色を付け、出てくる行と定義の候補をここに並べます。メソッドの宣言の名前を押すと、呼び出し元を並べます。Ctrl を押しながら語を押すか、語を押してから F12 を押すと、定義に移ります。</p>
         <div id="word-body" class="word-body" hidden>
           <div class="word-head">
             <b id="word-name" class="mono"></b>
@@ -255,7 +257,7 @@
           </div>
           <div class="word-cols">
             <section>
-              <h4>定義</h4>
+              <h4 id="word-defs-title">定義</h4>
               <ul id="word-defs" class="word-list"></ul>
             </section>
             <section>

@@ -306,12 +306,16 @@ class WebServerTest {
         String type = get(provider + "&atLine=14&name=Tables", token).body();
         assertTrue(type.contains("\"kind\":\"type\",\"label\":\"com.example.Tables\",\"path\":\"com/example/Tables.java\","
                 + "\"line\":3"), type);
-        // mapper のメソッドは、メソッドの宣言と、そのメソッドの文
+        // mapper のメソッドを宣言した行の名前は、そのメソッドの文と呼び出し元。同じメソッドの宣言は候補に入れない
         String mapper = get("/api/definition?gen=" + gen + "&path=" + enc("com/example/AccountMapper.java")
                 + "&atLine=12&name=findById", token).body();
-        assertTrue(mapper.contains("\"label\":\"AccountMapper.findById\""), mapper);
+        assertTrue(!mapper.contains("\"label\":\"AccountMapper.findById\""), mapper);
         assertTrue(mapper.contains("\"kind\":\"statement\""), mapper);
         assertTrue(mapper.contains("\"label\":\"AccountMapper.findById（"), mapper);
+        assertTrue(mapper.contains("\"declared\":true,\"relatedCount\":0,\"callers\":[],\"callerCount\":0"), mapper);
+        // Java のソースには、文を呼んでいる行を付ける（このフォルダの Java には mapper を呼ぶコードが無い）
+        String source = get("/api/source?gen=" + gen + "&path=" + enc("com/example/AccountMapper.java"), token).body();
+        assertTrue(source.contains("\"statementCalls\":[]"), source);
         // 識別子でない名前は 400、ほかの世代なら 409
         assertEquals(400, get(provider + "&atLine=49&name=" + enc("a.b"), token).statusCode());
         assertEquals(409, get("/api/definition?gen=999&name=describe", token).statusCode());

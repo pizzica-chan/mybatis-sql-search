@@ -1070,6 +1070,12 @@ final class WebServer {
     /** 1 つの名前から返す文の候補の上限 */
     private static final int MAX_DEFINITION_STATEMENTS = 50;
 
+    /** 宣言を押したときに返す、親と子のメソッドの上限 */
+    private static final int MAX_DEFINITION_RELATED = 50;
+
+    /** 宣言を押したときに返す、そのメソッドの呼び出し元の上限 */
+    private static final int MAX_DEFINITION_CALLERS = 200;
+
     /** 語の形。Java の識別子に使える文字だけ */
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}\\p{N}_$]+");
 
@@ -1097,7 +1103,9 @@ final class WebServer {
 
     /**
      * ソースの path の atLine 行に書いた name の定義の候補を返す。
-     * メソッドやクラスの宣言に加えて、mapper のメソッドなら、そのメソッドの文を返す
+     * メソッドやクラスの宣言に加えて、mapper のメソッドなら、そのメソッドの文を返す。
+     * name がその行で宣言したメソッドの名前なら、定義の代わりに、上書きされた親のメソッドと上書きした子のメソッド、
+     * そのメソッドの文と呼び出し元（declared、callers、callerCount）を返す
      */
     private void definition(HttpExchange ex, Map<String, String> params) throws IOException {
         AppState.Snapshot snap = state.snapshot();
@@ -1114,10 +1122,23 @@ final class WebServer {
         LoadResult r = snap.result();
         Path file = readableFile(r, params.get("path"));
         int line = (int) parseLong(params.get("atLine"), 0);
-        List<CallGraph.Definition> defs = callGraph(snap).definitionsOf(file, line, name);
+        CallGraph graph = callGraph(snap);
+        CallGraph.Method declared = file == null ? null : graph.declarationAt(file, line, name);
+        // 親と子のメソッドは、共通のインターフェースでは数が多いので、上限の数まで返し、全体の数（relatedCount）も返す
+        List<CallGraph.Definition> related = declared != null ? graph.relatedOf(declared) : List.of();
+        List<CallGraph.Definition> defs = declared != null
+                ? related.subList(0, Math.min(related.size(), MAX_DEFINITION_RELATED))
+                : graph.definitionsOf(file, line, name);
         List<Map<String, Object>> out = new ArrayList<>();
         Set<Integer> statementIdxs = new LinkedHashSet<>();
         List<SqlStatement> list = r.statements();
+        if (declared != null) {
+            for (int i = 0; i < list.size(); i++) {
+                if (isStatementOf(list.get(i), declared.type(), declared.name())) {
+                    statementIdxs.add(i);
+                }
+            }
+        }
         for (CallGraph.Definition d : defs) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("kind", d.kind());
@@ -1125,17 +1146,16 @@ final class WebServer {
             m.put("path", d.relativePath().replace('\\', '/'));
             m.put("line", d.line());
             out.add(m);
-            if (d.kind().equals("method")) {
+            if (!d.kind().equals("type")) {
                 for (int i = 0; i < list.size(); i++) {
-                    SqlStatement s = list.get(i);
-                    if (d.type().equals(s.namespace()) && d.name().equals(s.id())) {
+                    if (isStatementOf(list.get(i), d.type(), d.name())) {
                         statementIdxs.add(i);
                     }
                 }
             }
         }
         // ソースから定義が見つからない名前（XML の id など）は、同じ id の文を候補にする
-        if (defs.isEmpty()) {
+        if (defs.isEmpty() && declared == null) {
             for (int i = 0; i < list.size() && statementIdxs.size() < MAX_DEFINITION_STATEMENTS; i++) {
                 if (name.equals(list.get(i).id())) {
                     statementIdxs.add(i);
@@ -1144,16 +1164,85 @@ final class WebServer {
         }
         for (int i : statementIdxs) {
             SqlStatement s = list.get(i);
-            String ns = s.namespace() == null ? "" : s.namespace();
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("kind", "statement");
             m.put("idx", i);
-            m.put("label", ns.substring(ns.lastIndexOf('.') + 1) + "." + s.id() + "（" + s.type() + "）");
+            m.put("label", statementLabel(s));
             m.put("path", s.relativePath().replace('\\', '/'));
             m.put("line", s.startLine());
             out.add(m);
         }
-        sendJson(ex, 200, Map.of("name", name, "definitions", out));
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("name", name);
+        res.put("definitions", out);
+        if (declared != null) {
+            List<CallGraph.CallSite> sites = graph.callersOf(declared.id());
+            List<Map<String, Object>> callers = new ArrayList<>();
+            for (CallGraph.CallSite c : sites.subList(0, Math.min(sites.size(), MAX_DEFINITION_CALLERS))) {
+                CallGraph.Method from = graph.method(c.from());
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("label", from.displayName());
+                m.put("path", from.relativePath().replace('\\', '/'));
+                m.put("line", c.line());
+                // インターフェースの型の変数からの呼び出しで、ほかのクラスのメソッドが動くこともある
+                m.put("alternatives", c.alternatives());
+                callers.add(m);
+            }
+            res.put("declared", true);
+            res.put("relatedCount", related.size());
+            res.put("callers", callers);
+            res.put("callerCount", sites.size());
+        }
+        sendJson(ex, 200, res);
+    }
+
+    /**
+     * s が、type（パッケージ付きの名前。入れ子のクラスは Outer.Inner）の name というメソッドの文か。
+     * 入れ子のインターフェースの namespace は、MyBatis では Outer$Inner と書く
+     */
+    static boolean isStatementOf(SqlStatement s, String type, String name) {
+        return s.namespace() != null && type.equals(s.namespace().replace('$', '.')) && name.equals(s.id());
+    }
+
+    /** 文の短い名前（UserMapper.selectById（SELECT）） */
+    private static String statementLabel(SqlStatement s) {
+        String ns = s.namespace() == null ? "" : s.namespace();
+        return ns.substring(ns.lastIndexOf('.') + 1) + "." + s.id() + "（" + s.type() + "）";
+    }
+
+    /**
+     * Java のソース file の中で、文を呼んでいる行（呼び出し元の行）。line、文の番号 idx、文の短い名前 label。
+     * graph（呼び出しの木）を渡せば、呼び出しの木で見つけた呼び出しも足す（影響範囲と同じ）。呼び出しの木を作り終えていなければ、graph には null を渡す。
+     * resultMap のネストした select で動く文は、コードが呼ぶ文のほうだけを返す
+     */
+    static List<Map<String, Object>> statementCalls(List<SqlStatement> list, CallGraph graph, Path file) {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        for (int i = 0; i < list.size(); i++) {
+            SqlStatement s = list.get(i);
+            for (Caller c : s.callers()) {
+                if (c.via().isEmpty() && file.equals(c.file())) {
+                    addStatementCall(out, c.line(), i, s);
+                }
+            }
+            if (graph != null && s.namespace() != null) {
+                for (CallGraph.CallSite c : graph.callsTo(s.namespace(), s.id())) {
+                    if (file.equals(graph.method(c.from()).file())) {
+                        addStatementCall(out, c.line(), i, s);
+                    }
+                }
+            }
+        }
+        List<Map<String, Object>> sorted = new ArrayList<>(out.values());
+        sorted.sort(Comparator.comparingInt(m -> (Integer) m.get("line")));
+        return sorted;
+    }
+
+    private static void addStatementCall(Map<String, Map<String, Object>> out, int line, int idx, SqlStatement s) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("line", line);
+        m.put("idx", idx);
+        m.put("label", statementLabel(s));
+        out.putIfAbsent(line + ":" + idx, m);
     }
 
     /** 開くファイルと行。relativePath は読み込んだフォルダからのパス */
@@ -1251,6 +1340,13 @@ final class WebServer {
         m.put("lang", xml ? "xml" : java ? "java" : "text");
         m.put("line", t.line());
         m.put("text", text.replace("\r\n", "\n").replace('\r', '\n'));
+        // 文の番号は世代ごとに変わるので、画面が持っている世代と同じときだけ返す
+        AppState.Snapshot snap = state.snapshot();
+        if (java && snap != null && snap.generation() == parseLong(params.get("gen"), -1)) {
+            CallGraphCache.Entry ready = graphs.ready(snap.generation());
+            m.put("statementCalls", statementCalls(snap.result().statements(), ready == null ? null : ready.graph(),
+                    t.file()));
+        }
         sendJson(ex, 200, m);
     }
 
