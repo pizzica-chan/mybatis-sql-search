@@ -2401,11 +2401,10 @@ async function loadFlow(idx) {
   else if (r.starts.length) chooseFlowStart(0);
 }
 
-const FLOW_HELP = '文を呼び出しているメソッドを 1 段目に表示し、そのメソッドの呼び出し元を 2 段目、3 段目と下に並べます。'
-  + '呼び出し元が 1 つだけなら続けて開き、2 つ以上なら、段の下の候補から選んだものを開きます。'
-  + 'いちばん上の行には開いた段を入口から文までの順に並べ、名前を押すとその段に移ります。'
-  + 'コードでは、上の段のメソッドを呼んでいる行の背景に色を付けます。文を直接呼んでいる行（mapper のメソッドの呼び出しなど）は、'
-  + 'どの段でも行番号の横に橙色の線を引き、文の名前に色を付けます。';
+const FLOW_HELP = '文を呼ぶメソッドを 1 段目に、その呼び出し元を 2 段目、3 段目と下へ並べます。'
+  + '呼び出し元が 1 つなら続けて開き、2 つ以上なら段の下で選んだ候補を開きます。'
+  + 'いちばん上の行は入口から文までの経路で、名前を押すとその段に移ります。'
+  + 'コードでは、上の段を呼んでいる行の背景に色を付け、文を直接呼んでいる行に橙色の線を引きます。';
 
 /** 見出しと、文を呼び出している所の候補 */
 function renderFlow() {
@@ -2669,7 +2668,7 @@ function flowCallers(node, level) {
     return el('div', { class: 'flow-end' },
       el('span', {
         class: 'muted',
-        text: m.entry ? `呼び出し元のない ${withParticle(m.entry.kindLabel, 'の')}入口です。`
+        text: m.entry ? `${withParticle(m.entry.kindLabel, 'の')}入口です。これ以上さかのぼる呼び出し元はありません。`
           : '呼び出し元が見つかりません。',
       }),
       m.entry ? null : impactPrivateBadge(m));
