@@ -194,14 +194,22 @@ public final class CallerFinder {
      * @param member    フィールドかメソッドの名前
      * @param viaMethod member がメソッド（getUserMapper().findById() の getUserMapper）か
      * @param owner     ほかのオブジェクトのフィールドやメソッドのとき（deps.userMapper().findById()）、そのオブジェクトの型の名前
+     * @param typeName  member がクラスの名前でもあるか（ResourceUtil.query() の ResourceUtil）。親クラスのフィールドに
+     *                  見つからなければ static メソッドの呼び出しなので、親クラスの型引数の mapper の呼び出しにしない
      */
     private record Pending(Caller caller, List<String> classes, String member, boolean viaMethod, String method,
-                           Set<String> guessed, String owner, Imports imports) {
+                           Set<String> guessed, String owner, Imports imports, boolean typeName) {
+        Pending(Caller caller, List<String> classes, String member, boolean viaMethod, String method,
+                Set<String> guessed, String owner, Imports imports) {
+            this(caller, classes, member, viaMethod, method, guessed, owner, imports, false);
+        }
     }
 
     private final Map<String, ClassInfo> classes = new HashMap<>();
     private final Map<String, Set<String>> classesBySimple = new HashMap<>();
     private final List<Pending> pending = new ArrayList<>();
+    /** {@link #isTypeName} で調べた、java.lang のクラスの名前かどうか。同じ名前を何度も調べないために残す */
+    private static final Map<String, Boolean> JAVA_LANG_TYPES = new java.util.concurrent.ConcurrentHashMap<>();
     /** ライブラリのサービスのクラス（ServiceImpl）が持つ mapper のフィールドとメソッドの名前 */
     private static final Set<String> BASE_MAPPER_NAMES = Set.of("baseMapper", "getBaseMapper", "mapper", "getMapper");
     private final List<Pending> libraryPending = new ArrayList<>();
@@ -1413,10 +1421,11 @@ public final class CallerFinder {
                         break;
                     }
                 }
-                for (int i = 0; !found && namespaces.isEmpty() && i < p.classes().size(); i++) {
+                for (int i = 0; !found && !p.typeName() && namespaces.isEmpty() && i < p.classes().size(); i++) {
                     namespaces = superArgMapper(p.classes().get(i), p.method(), 0);
                 }
-                for (int i = 0; !found && namespaces.isEmpty() && !p.viaMethod() && i < p.classes().size(); i++) {
+                for (int i = 0; !found && !p.typeName() && namespaces.isEmpty() && !p.viaMethod()
+                        && i < p.classes().size(); i++) {
                     namespaces = typeVarField(p.classes().get(i), p.member());
                 }
             }
@@ -1553,7 +1562,8 @@ public final class CallerFinder {
         if (undeclared != null) {
             String guess = guessFromName(undeclared);
             pending.add(new Pending(callerAt(at), enclosingClasses(at), undeclared, false, method,
-                    guess == null ? Set.of() : namespaces(unit, guess), null, Imports.NONE));
+                    guess == null ? Set.of() : namespaces(unit, guess), null, Imports.NONE,
+                    guess == null && isTypeName(unit, undeclared)));
             return Set.of();
         }
         String type = typeOf(scope, at);
@@ -1887,6 +1897,30 @@ public final class CallerFinder {
             return Set.of(resolved);
         }
         return imports.single(type) == null && candidates.size() == 1 ? candidates : Set.of();
+    }
+
+    /**
+     * ResourceUtil.query() の ResourceUtil のように、名指しの import、同じパッケージ、* の import、同じファイルか
+     * java.lang のクラスの名前か。mapper の名前は含めない
+     */
+    private boolean isTypeName(CompilationUnit unit, String name) {
+        if (name.isEmpty() || !Character.isUpperCase(name.charAt(0)) || namespacesBySimple.containsKey(name)) {
+            return false;
+        }
+        Imports imports = Imports.of(unit);
+        if (imports.single(name) != null
+                || imports.resolve(name, n -> sources.hasTypeFile(n.substring(0, Math.max(0, n.lastIndexOf('.'))), name)) != null
+                || !unit.findAll(TypeDeclaration.class, t -> t.getNameAsString().equals(name)).isEmpty()) {
+            return true;
+        }
+        return JAVA_LANG_TYPES.computeIfAbsent(name, n -> {
+            try {
+                Class.forName("java.lang." + n, false, null);
+                return true;
+            } catch (ClassNotFoundException | LinkageError e) {
+                return false;
+            }
+        });
     }
 
     /** 変数・引数・フィールドの宣言が見つからない名前。宣言があれば null */

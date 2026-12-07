@@ -453,3 +453,11 @@
   - JeecgBoot に入っている xxl-job の `XxlJobAdminBootstrap.getInstance().getXxlJobLogMapper().load(id)` のように、ほかのクラスのメソッドの戻り値をつないだ式からの mapper の呼び出しが、呼び出し元の検索から抜けていた（25 か所。呼び出しの木は見つけていた）。この文は `called:no` の絞り込みで、使われていない文として出ていた
   - 型が決まらない式から、文の id と同じ名前のメソッドを呼んでいる所を、警告に出すようにした。初めは、名前が同じだけの呼び出しをすべて数えたので、ruoyi-vue-pro で 186 か所になり、本当の漏れは 1 つも含まれていなかった。式に mapper か dao の語があるものに絞り、Mockito の `verify(...)` と `when(...)` を除いた。6 本では、警告は ruoyi-vue-pro の 1 か所だけになった（id の値が決まらない SqlSession の呼び出しの警告と同じ行なので、そちらにだけ出す）
   - jpetstore-6 の `order.getLineItems().forEach(lineItem -> ...)` のように、メソッドの戻り値のリストの要素を受け取るラムダの引数は、型が決まらない。6 本では、呼んでいるのがエンティティの getter と setter だけで、SQL の経路に関係しないので、直さない
+
+## 2026-12-07 JavaParser の Symbol Solver との突き合わせ
+
+- 観点: 技術的な正しさ（呼び出し元と呼び出しの木の、mapper の呼び出しの漏れと誤り）
+- 範囲: 前の節と同じ公開されている 6 本のプロジェクトで、文の id と同じ名前のメソッドを、受け手を書いて呼んでいる所すべて。呼び出し元の検索か呼び出しの木に入っているかと、JavaParser の Symbol Solver（javaparser-symbol-solver-core 3.27.0）で解いた受け手の型が mapper かを比べた。Symbol Solver には依存ライブラリの jar を渡さず、JDK とプロジェクトのソースだけで型を解かせた。SqlSession に文字列の id を渡す呼び出しは、Symbol Solver では比べられないので対象外
+- モデル: claude-opus-5-5（エフォート: 不明）
+- 結果: 指摘 1 件。直した（この記録と同じコミット）。Symbol Solver だけが mapper の呼び出しと解いた所（いまの作りの漏れの候補）は、6 本とも 0 か所だった
+  - 親クラスの型引数に mapper を書いたクラス（`ServiceImpl<SysDictMapper, SysDict>`）で、クラスの名前から static メソッドを呼ぶ所（JeecgBoot の `ResourceUtil.queryManyDictByKeys(...)`）を、型引数の mapper の呼び出しにしていた。宣言の見えない名前を親クラスのフィールドかもしれないとして扱い、型引数の mapper に同じ id の文があれば、その文を呼ぶものとしていたため。import などからクラスの名前と分かる名前は、親クラスのフィールドに見つからなければ、型引数の mapper の呼び出しにしないようにした
