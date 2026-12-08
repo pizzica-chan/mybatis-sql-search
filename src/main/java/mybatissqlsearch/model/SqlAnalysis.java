@@ -96,6 +96,29 @@ public record SqlAnalysis(
         return sb.toString();
     }
 
+    /**
+     * 「テーブル.列」の形の名前（columns のキー、col: の条件の値）で、テーブルと列を分ける「.」の位置。無ければ -1。
+     * `${...}` の中の「.」では分けない（ORDER BY ${cond.sortColumn} の列 members.${cond.sortColumn} は
+     * members と ${cond.sortColumn}）。schema.table の形のテーブル名を、スキーマとテーブルに分けるのにも使う。
+     * 画面（app.js の columnDot）も同じ決まりで分ける
+     */
+    public static int columnDot(String name) {
+        int dot = -1;
+        int depth = 0;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if ((c == '$' || c == '#') && i + 1 < name.length() && name.charAt(i + 1) == '{') {
+                depth++;
+                i++;
+            } else if (c == '}' && depth > 0) {
+                depth--;
+            } else if (c == '.' && depth == 0) {
+                dot = i;
+            }
+        }
+        return dot;
+    }
+
     /** 操作が記録されていないテーブルは、読むだけのテーブルとみなす。 */
     public static Set<Op> effectiveOps(Set<Op> ops) {
         return ops.isEmpty() ? EnumSet.of(Op.R) : EnumSet.copyOf(ops);

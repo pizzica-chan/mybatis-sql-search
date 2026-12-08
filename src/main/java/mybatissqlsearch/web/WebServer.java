@@ -567,23 +567,25 @@ final class WebServer {
         return m;
     }
 
-    private static String tableOf(String column) {
-        int dot = column.lastIndexOf('.');
+    static String tableOf(String column) {
+        int dot = SqlAnalysis.columnDot(column);
         return dot < 0 ? "" : column.substring(0, dot);
     }
 
     /** 読み込んだすべての文に出てくるテーブルと、テーブルごとの列。条件を組み立てる画面の候補に使う。 */
     private Map<String, Object> schema() {
-        Map<String, Object> m = new LinkedHashMap<>();
         AppState.Snapshot snap = state.snapshot();
-        if (snap == null) {
-            m.put("generation", 0);
-            m.put("tables", List.of());
-            return m;
-        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("generation", snap == null ? 0 : snap.generation());
+        m.put("tables", snap == null ? List.of() : schemaTables(snap.result().statements()));
+        return m;
+    }
+
+    /** 文に出てくるテーブル（name）と、テーブルごとの列（columns）。テーブルの名前の順 */
+    static List<Map<String, Object>> schemaTables(List<SqlStatement> statements) {
         Map<String, String> display = new java.util.TreeMap<>();
         Map<String, Set<String>> columns = new LinkedHashMap<>();
-        for (SqlStatement s : snap.result().statements()) {
+        for (SqlStatement s : statements) {
             for (String table : s.analysis().tables().keySet()) {
                 // FROM ${table} の ${table} に呼び出し元が渡す値も、テーブルの候補にする
                 for (String t : SearchQuery.withVariableValues(table, s)) {
@@ -591,7 +593,10 @@ final class WebServer {
                 }
             }
             for (String c : s.analysis().columns().keySet()) {
-                int dot = c.lastIndexOf('.');
+                int dot = SqlAnalysis.columnDot(c);
+                if (dot < 0) {
+                    continue;
+                }
                 String t = SearchQuery.normalizeName(c.substring(0, dot));
                 if (t.equals("?")) {
                     continue;
@@ -612,9 +617,7 @@ final class WebServer {
             t.put("columns", new ArrayList<>(columns.getOrDefault(e.getKey(), Set.of())));
             tables.add(t);
         }
-        m.put("generation", snap.generation());
-        m.put("tables", tables);
-        return m;
+        return tables;
     }
 
     private static List<Map<String, Object>> tablesJson(SqlAnalysis a) {

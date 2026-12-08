@@ -1094,15 +1094,33 @@ function clausesKind(ks) {
 }
 
 /**
+ * 「テーブル.列」の形の名前で、テーブルと列を分ける「.」の位置。無ければ -1。${...} の中の「.」では分けない
+ * （members.${cond.sortColumn} は members と ${cond.sortColumn}）。サーバーの SqlAnalysis.columnDot と同じ決まり
+ */
+function columnDot(name) {
+  let dot = -1;
+  let depth = 0;
+  for (let i = 0; i < name.length; i++) {
+    const c = name[i];
+    if ((c === '$' || c === '#') && name[i + 1] === '{') {
+      depth++;
+      i++;
+    } else if (c === '}' && depth > 0) depth--;
+    else if (c === '.' && depth === 0) dot = i;
+  }
+  return dot;
+}
+
+/**
  * 列の条件の値を、テーブルの欄と列の欄に分ける。| で区切った値は、
  * テーブルと列のすべての組み合わせ（a.x|a.y|b.x|b.y）のときだけ「a|b」と「x|y」に分けられる。分けられなければ null
  */
 function splitTableColumn(value) {
   const parts = value.split('|').map((v) => v.trim()).filter((v) => v);
   if (parts.length === 0) return null;
-  if (parts.every((v) => !v.includes('.'))) return { table: '', col: parts.join('|') };
-  if (!parts.every((v) => v.includes('.'))) return null;
-  const pairs = parts.map((v) => [v.slice(0, v.lastIndexOf('.')), v.slice(v.lastIndexOf('.') + 1)]);
+  if (parts.every((v) => columnDot(v) < 0)) return { table: '', col: parts.join('|') };
+  if (!parts.every((v) => columnDot(v) >= 0)) return null;
+  const pairs = parts.map((v) => [v.slice(0, columnDot(v)), v.slice(columnDot(v) + 1)]);
   const tables = [...new Set(pairs.map(([t]) => t))];
   const cols = [...new Set(pairs.map(([, c]) => c))];
   const all = new Set(parts);

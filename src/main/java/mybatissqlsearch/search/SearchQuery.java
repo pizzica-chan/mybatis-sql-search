@@ -244,8 +244,8 @@ public final class SearchQuery {
      */
     private static Pattern nameHighlight(String kind, String value) {
         String v = value;
-        if (kind.equals("col") && v.contains(".")) {
-            int dot = v.lastIndexOf('.');
+        int dot = kind.equals("col") ? SqlAnalysis.columnDot(v) : -1;
+        if (dot >= 0) {
             v = wildcardOnly(v.substring(dot + 1)) ? v.substring(0, dot) : v.substring(dot + 1);
         }
         if (wildcardOnly(v)) {
@@ -302,7 +302,7 @@ public final class SearchQuery {
                     boolean may = false;
                     for (String value : f.values()) {
                         String v = normalizeName(value);
-                        int dot = v.lastIndexOf('.');
+                        int dot = SqlAnalysis.columnDot(v);
                         if (dot < 0) {
                             may = true;
                             break;
@@ -533,12 +533,12 @@ public final class SearchQuery {
      * テーブルを書かない値やワイルドカードのテーブルでは「*」に一致させない（* を使う文がすべて一致してしまうため）。
      */
     private static boolean anyColumnMatches(Filter f, String column) {
-        int dot = column.lastIndexOf('.');
+        int dot = SqlAnalysis.columnDot(column);
         String table = dot < 0 ? "" : column.substring(0, dot);
         String name = column.substring(dot + 1);
         for (String value : f.values()) {
             String v = normalizeName(value);
-            int vdot = v.lastIndexOf('.');
+            int vdot = SqlAnalysis.columnDot(v);
             if (vdot < 0) {
                 if (globToPattern(v).matcher(name).matches()) {
                     return true;
@@ -562,7 +562,7 @@ public final class SearchQuery {
         if (p.matcher(normalized).matches()) {
             return true;
         }
-        int dot = normalized.lastIndexOf('.');
+        int dot = SqlAnalysis.columnDot(normalized);
         return dot >= 0 && p.matcher(normalized.substring(dot + 1)).matches();
     }
 
